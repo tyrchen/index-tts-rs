@@ -42,7 +42,7 @@ make install-skill
 cargo build --release --workspace --locked
 ```
 
-`make install` combines CLI installation with skill installation. The skill step replaces existing `itts` skill directories under `~/.agents/skills`, `~/.claude/skills`, and `~/.gemini/config/skills`; use `cargo install` alone if you maintain customized copies.
+`make install` combines CLI installation with skill installation. The skill step replaces existing `itts` skill directories under `~/.agents/skills`, `~/.claude/skills`, and `~/.gemini/config/skills`; use `cargo install` alone if you maintain customized copies. When the `clade` CLI is on the PATH, the skill step instead registers the skill as `itts@<version>` (`clade skill publish`, from `.agents/instructions.yaml`) and Clade writes it into `~/.claude/skills` and `~/.agents/skills`.
 
 The default README is English; the [Chinese README](README.zh-CN.md) covers the same workflow. Release source packages and publication steps are described in the [release guide](docs/usage/releasing.md).
 

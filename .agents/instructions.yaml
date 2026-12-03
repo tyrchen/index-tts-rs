@@ -1,0 +1,7 @@
+# Clade manifest (clade.instructions/v1). Only its `skills` section is used here: the itts skill's source is
+# .agents/skills/itts, and `make install-skill` (run by `make install`) registers this version with Clade, which
+# writes it into ~/.claude/skills and ~/.agents/skills on every machine of the workspace.
+schema: clade.instructions/v1
+skills:
+  provides:
+    itts: {path: .agents/skills/itts, release: itts}

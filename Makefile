@@ -14,12 +14,18 @@ build:
 install: install-skill
 	@cargo install --path apps/cli --locked --force
 
+# With the clade CLI: register the skill of the default branch as itts@<version>; Clade writes it into the user skill
+# directories of every machine. Without it: copy the skill into those directories.
 install-skill:
-	@mkdir -p ~/.agents/skills ~/.claude/skills ~/.gemini/config/skills
-	@rm -rf ~/.agents/skills/itts ~/.claude/skills/itts ~/.gemini/config/skills/itts
-	@cp -R .agents/skills/itts ~/.agents/skills/itts
-	@cp -R .claude/skills/itts ~/.claude/skills/itts
-	@cp -R .agents/skills/itts ~/.gemini/config/skills/itts
+	@if command -v clade >/dev/null 2>&1; then \
+		clade skill publish --repo "$(CURDIR)" --release "itts@$(RELEASE_VERSION)"; \
+	else \
+		mkdir -p ~/.agents/skills ~/.claude/skills ~/.gemini/config/skills; \
+		rm -rf ~/.agents/skills/itts ~/.claude/skills/itts ~/.gemini/config/skills/itts; \
+		cp -R .agents/skills/itts ~/.agents/skills/itts; \
+		cp -R .claude/skills/itts ~/.claude/skills/itts; \
+		cp -R .agents/skills/itts ~/.gemini/config/skills/itts; \
+	fi
 
 serve:
 	@cargo run --release --locked -p index-tts-rs-server -- $(SERVER_ARGS)
