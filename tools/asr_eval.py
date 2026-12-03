@@ -12,8 +12,12 @@ ElevenLabs Scribe transcript (reference only — this tool never calls a paid AP
   synth    OUT_DIR             synthesize the stutter / omission / substitution / digit samples
                                with `itts synth` and splice the cut-and-paste ones; prints JSONL
   whisper  MANIFEST OUT        whisper-cli transcripts (reshape's local recognizer and command)
-  itts     MANIFEST OUT        `itts verify --output json` per sample (also yields listen + align)
+  itts     MANIFEST OUT        `itts verify --output json` per sample (also yields listen + align);
+                               with --runtime, --model applies to English samples too
   report   MANIFEST --verify OUT [--alt OUT --alt-label NAME] [--whisper OUT]   recall table
+  agree    MANIFEST A B        token agreement of the recognized units of two `itts` runs, the
+                               detection (>= warning) of each, and each run's unit error rate
+                               against the script on clean samples, per language and kind
 """
 
 from __future__ import annotations
@@ -167,8 +171,10 @@ def cmd_itts(args: argparse.Namespace) -> None:
         cmd = [args.bin, "verify", sample["audio"], "--lang", sample["lang"], "--stdin", "--output", "json"]
         if args.socket:
             cmd += ["--socket", args.socket]
-        if args.model and sample["lang"] != "en":
+        if args.model and (sample["lang"] != "en" or args.runtime):
             cmd += ["--model", args.model]
+        if args.runtime:
+            cmd += ["--runtime", args.runtime]
         started = time.perf_counter()
         done = subprocess.run(cmd, input=sample["text"].encode(), capture_output=True)
         doc = json.loads(done.stdout or b"{}")
@@ -323,6 +329,64 @@ def cmd_report(args: argparse.Namespace) -> None:
         Path(args.out).write_text(json.dumps({"recall": report, "timing": timing, "rtf": rtf}, ensure_ascii=False, indent=1))
 
 
+def edit_distance(a: list[str], b: list[str]) -> int:
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        prev, row[0] = row[0], i
+        for j, y in enumerate(b, 1):
+            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (x != y))
+    return row[-1]
+
+
+def script_units(text: str, lang: str) -> list[str]:
+    """Comparable units: CJK characters for Chinese, lowercase letter words for English."""
+    if lang == "en":
+        return re.findall(r"[a-z']+", text.lower())
+    return re.findall(r"[一-鿿]", text)
+
+
+def cmd_agree(args: argparse.Namespace) -> None:
+    manifest = load_manifest(args.manifest)
+    runs = [json.loads(Path(p).read_text()) for p in (args.a, args.b)]
+    rows, diffs = {}, []
+    for s in manifest:
+        docs = [run.get(s["id"], {}) for run in runs]
+        if any(d.get("status") != "ok" for d in docs):
+            rows.setdefault(("errors", ""), []).append(s["id"])
+            continue
+        units = [[t["text"] for t in d["heard"]["tokens"]] for d in docs]
+        dist = edit_distance(*units)
+        flagged = [verify_level(d) >= 2 for d in docs]
+        if s["kind"] == "clean":
+            ref = script_units(s["text"], s["lang"])
+            errs = [edit_distance(ref, script_units(d["heard"]["text"], s["lang"])) for d in docs]
+        else:
+            ref, errs = [], [0, 0]
+        for key in ((s["lang"], s["kind"]), (s["lang"], "all"), ("all", "all")):
+            rows.setdefault(key, []).append((dist, max(map(len, units)), *flagged, len(ref), *errs))
+        if dist:
+            diffs.append({"id": s["id"], "a": docs[0]["heard"]["text"], "b": docs[1]["heard"]["text"]})
+    errors = rows.pop(("errors", ""), [])
+    print(f"| lang | kind | n | token agreement | flagged ({args.a_label}) | flagged ({args.b_label}) "
+          f"| script UER ({args.a_label}) | script UER ({args.b_label}) |")
+    print("|---|---|---|---|---|---|---|---|")
+    table = {}
+    for (lang, kind), vals in sorted(rows.items()):
+        dist, total = sum(v[0] for v in vals), sum(v[1] for v in vals)
+        agreement = 1 - dist / total if total else 1.0
+        fa, fb = sum(v[2] for v in vals), sum(v[3] for v in vals)
+        ref = sum(v[4] for v in vals)
+        uer = [sum(v[5 + i] for v in vals) / ref if ref else None for i in (0, 1)]
+        table[f"{lang}/{kind}"] = {"n": len(vals), "agreement": agreement, "flaggedA": fa, "flaggedB": fb,
+                                   "scriptUerA": uer[0], "scriptUerB": uer[1]}
+        cells = " | ".join(f"{u:.4f}" if u is not None else "-" for u in uer)
+        print(f"| {lang} | {kind} | {len(vals)} | {agreement:.4f} | {fa} | {fb} | {cells} |")
+    print(f"\n{len(diffs)} samples differ; {len(errors)} failed in either run: {errors}")
+    if args.out:
+        Path(args.out).write_text(json.dumps({"table": table, "diffs": diffs, "errors": errors},
+                                             ensure_ascii=False, indent=1))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -340,6 +404,7 @@ def main() -> None:
     p.add_argument("--bin", default="itts")
     p.add_argument("--socket")
     p.add_argument("--model", help="recognizer for non-English samples (default: sense-voice)")
+    p.add_argument("--runtime", choices=["onnx", "mlx"], help="recognizer runtime (default: onnx)")
     p.set_defaults(func=cmd_itts)
     p = sub.add_parser("report")
     p.add_argument("manifest")
@@ -349,6 +414,14 @@ def main() -> None:
     p.add_argument("--whisper")
     p.add_argument("--out")
     p.set_defaults(func=cmd_report)
+    p = sub.add_parser("agree")
+    p.add_argument("manifest")
+    p.add_argument("a")
+    p.add_argument("b")
+    p.add_argument("--a-label", default="A")
+    p.add_argument("--b-label", default="B")
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_agree)
     args = parser.parse_args()
     args.func(args)
 

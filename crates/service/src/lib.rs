@@ -44,7 +44,7 @@ pub use events::{Backend, ChunkInfo, JobEvent, JobStarted, JobSummary};
 pub use listen::run_listen;
 pub use listen::{
     HeardUnit, ListenJob, ListenResult, ListenTimings, MAX_LISTEN_SECS, MIN_LISTEN_SECS,
-    PreparedListen, RECOGNIZER_NAME, RECOGNIZER_VERSION, RecognizerInfo, asr_unavailable,
+    PreparedListen, RECOGNIZER_VERSION, RecognizedTag, RecognizerInfo, asr_unavailable,
 };
 pub use request::{
     AdvancedOptions, DEFAULT_PARAGRAPH_PAUSE_MS, MAX_SILENCE_MS, MAX_SPEED, MIN_SPEED, PathPolicy,

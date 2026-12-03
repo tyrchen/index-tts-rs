@@ -116,7 +116,7 @@ Useful flags: `--speed 0.9` (larger is faster), `--emo "calm:0.6"`, `--lang en`,
 
 ### Hearing and checking a recording
 
-`itts listen line.wav --lang zh --output json` transcribes verbatim with a local non-autoregressive recognizer (Paraformer for `zh`/`zh/en`, SenseVoice for `yue`/`ja`, Parakeet for `en`; `--model` overrides; each model downloads once on first use). Unlike Whisper it keeps stutters and repeats and returns numbers as spoken; `tokens` are one per character or word with approximate `start`/`end`.
+`itts listen line.wav --lang zh --output json` transcribes verbatim with a local non-autoregressive recognizer (Paraformer for `zh`/`zh/en`, SenseVoice for `yue`/`ja`, Parakeet for `en`; `--model` overrides; each model downloads once on first use). Unlike Whisper it keeps stutters and repeats and returns numbers as spoken; `tokens` are one per character or word with approximate `start`/`end`. `--model sense-voice --runtime mlx` runs SenseVoice on the Apple GPU (about 10× faster, same findings) and adds `language`, `emotion` and `event` (`{label, score}`; events include `speech`, `bgm`, `laughter`, `applause`) for the recording; `verify` accepts `--runtime` too but defaults to ONNX.
 
 `itts verify line.mp3 --lang zh --stdin --output json < say.txt` aligns and recognizes at once and returns `verdict` (`clean`/`info`/`warning`/`error`), `findings` (`kind`: `repeat`, `insertion`, `omission`, `substitution`, `number`; `severity`; `expected`, `heard`; `chars` into the script; `start`/`end` seconds), the recognizer output under `heard`, and the full alignment under `align`.
 

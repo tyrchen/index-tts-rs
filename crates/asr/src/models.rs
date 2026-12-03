@@ -1,8 +1,11 @@
-//! The recognizer models itts can run, where their files live, and first-use downloads.
+//! The recognizer models itts can run, on which runtime, where their files live, and first-use
+//! downloads.
 //!
-//! Every model is a pinned revision of a sherpa-onnx export on Hugging Face Hub. Files are
-//! looked up in the Hub cache (`HF_HUB_CACHE`, `$HF_HOME/hub`, `~/.cache/huggingface/hub`) and
-//! must have their recorded sizes; a fresh download is also checked against its BLAKE3 digest.
+//! A [`Recognizer`] is a model on a runtime: ONNX Runtime (pinned sherpa-onnx exports) or MLX
+//! (pinned GGUF builds published by the `FunASR` authors). Every file is a pinned revision of a
+//! Hugging Face Hub repository. Files are looked up in the Hub cache (`HF_HUB_CACHE`,
+//! `$HF_HOME/hub`, `~/.cache/huggingface/hub`) and must have their recorded sizes; a fresh
+//! download is also checked against its BLAKE3 digest.
 
 use std::{
     env, fmt,
@@ -40,6 +43,61 @@ pub enum AsrModel {
     Parakeet,
 }
 
+/// The runtime a recognizer runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[non_exhaustive]
+pub enum AsrRuntime {
+    /// ONNX Runtime on the CPU (sherpa-onnx, int8 exports).
+    #[default]
+    Onnx,
+    /// MLX on the Apple GPU (float16 GGUF weights).
+    Mlx,
+}
+
+impl AsrRuntime {
+    /// Every runtime.
+    pub const ALL: [Self; 2] = [Self::Onnx, Self::Mlx];
+
+    /// Wire name (`onnx`, `mlx`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Onnx => "onnx",
+            Self::Mlx => "mlx",
+        }
+    }
+
+    /// Name reported as the recognizer's `name` (`sherpa-onnx`, `mlx`).
+    #[must_use]
+    pub const fn engine_name(self) -> &'static str {
+        match self {
+            Self::Onnx => "sherpa-onnx",
+            Self::Mlx => "mlx",
+        }
+    }
+}
+
+impl fmt::Display for AsrRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AsrRuntime {
+    type Err = AsrError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|runtime| runtime.as_str() == value)
+            .ok_or_else(|| {
+                AsrError::invalid(format!(
+                    "unknown speech recognition runtime `{value}`; expected onnx or mlx"
+                ))
+            })
+    }
+}
+
 /// One file of a model snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFile {
@@ -49,6 +107,17 @@ pub struct ModelFile {
     pub size: u64,
     /// BLAKE3 digest (hex) checked after a download.
     pub blake3: &'static str,
+}
+
+/// Files of one pinned Hugging Face Hub repository revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelSource {
+    /// Repository id (`owner/name`).
+    pub repo: &'static str,
+    /// Pinned revision (commit).
+    pub revision: &'static str,
+    /// Files used from it.
+    pub files: &'static [ModelFile],
 }
 
 const SENSE_VOICE_FILES: &[ModelFile] = &[
@@ -100,6 +169,50 @@ const PARAKEET_FILES: &[ModelFile] = &[
     },
 ];
 
+const SENSE_VOICE_GGUF_FILES: &[ModelFile] = &[ModelFile {
+    name: "sensevoice-small-f16.gguf",
+    size: 470_197_600,
+    blake3: "1b7431e799fd736b86dfb3b2d798f0da577b886024cb8aa47fdd3a76c206bd2c",
+}];
+
+/// The feature normalization of `SenseVoice` (the GGUF build stores it incorrectly).
+const SENSE_VOICE_MVN_FILES: &[ModelFile] = &[ModelFile {
+    name: "am.mvn",
+    size: 11_203,
+    blake3: "c4130da8b4faba1d6bb2f4040d48cb7dee7c93553a58cbb6e4fb43b6f06ddb7e",
+}];
+
+const SENSE_VOICE_ONNX_SOURCES: &[ModelSource] = &[ModelSource {
+    repo: "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+    revision: "2365baeacb507f821a0c8120fcee3d484dba7a07",
+    files: SENSE_VOICE_FILES,
+}];
+
+const PARAFORMER_ONNX_SOURCES: &[ModelSource] = &[ModelSource {
+    repo: "csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14",
+    revision: "def027084691107096b5ebba69785756d63de6c5",
+    files: PARAFORMER_FILES,
+}];
+
+const PARAKEET_ONNX_SOURCES: &[ModelSource] = &[ModelSource {
+    repo: "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+    revision: "1ab9323565ddb038682214b292f588070a538ce2",
+    files: PARAKEET_FILES,
+}];
+
+const SENSE_VOICE_MLX_SOURCES: &[ModelSource] = &[
+    ModelSource {
+        repo: "FunAudioLLM/SenseVoiceSmall-GGUF",
+        revision: "90c1c61912018b70ada0fcc024ea24aca62f2e63",
+        files: SENSE_VOICE_GGUF_FILES,
+    },
+    ModelSource {
+        repo: "FunAudioLLM/SenseVoiceSmall",
+        revision: "3847d57b6bdf2dd8875cb1508d2af43d80a16bf7",
+        files: SENSE_VOICE_MVN_FILES,
+    },
+];
+
 impl AsrModel {
     /// Every model, in documentation order.
     pub const ALL: [Self; 3] = [Self::SenseVoice, Self::Paraformer, Self::Parakeet];
@@ -114,45 +227,13 @@ impl AsrModel {
         }
     }
 
-    /// Hugging Face repository of the sherpa-onnx export.
+    /// Runtimes this model runs on (`Parakeet` has no MLX port).
     #[must_use]
-    pub const fn repo(self) -> &'static str {
-        match self {
-            Self::SenseVoice => "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
-            Self::Paraformer => "csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14",
-            Self::Parakeet => "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+    pub const fn runs_on(self, runtime: AsrRuntime) -> bool {
+        match runtime {
+            AsrRuntime::Onnx => true,
+            AsrRuntime::Mlx => matches!(self, Self::SenseVoice),
         }
-    }
-
-    /// Pinned repository revision.
-    #[must_use]
-    pub const fn revision(self) -> &'static str {
-        match self {
-            Self::SenseVoice => "2365baeacb507f821a0c8120fcee3d484dba7a07",
-            Self::Paraformer => "def027084691107096b5ebba69785756d63de6c5",
-            Self::Parakeet => "1ab9323565ddb038682214b292f588070a538ce2",
-        }
-    }
-
-    /// Files the recognizer loads.
-    #[must_use]
-    pub const fn files(self) -> &'static [ModelFile] {
-        match self {
-            Self::SenseVoice => SENSE_VOICE_FILES,
-            Self::Paraformer => PARAFORMER_FILES,
-            Self::Parakeet => PARAKEET_FILES,
-        }
-    }
-
-    /// Download size in bytes.
-    ///
-    /// ```
-    /// use index_tts_rs_asr::AsrModel;
-    /// assert!(AsrModel::SenseVoice.total_bytes() > 200 * 1024 * 1024);
-    /// ```
-    #[must_use]
-    pub fn total_bytes(self) -> u64 {
-        self.files().iter().map(|file| file.size).sum()
     }
 
     /// Whether this model recognizes `language`.
@@ -200,6 +281,83 @@ impl AsrModel {
     }
 }
 
+/// A model on a runtime: what recognizes a recording, and what identifies its output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Recognizer {
+    /// The model.
+    pub model: AsrModel,
+    /// The runtime.
+    pub runtime: AsrRuntime,
+}
+
+impl Recognizer {
+    /// `model` on `runtime`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AsrError::InvalidArgument`] when the model has no port to the runtime.
+    ///
+    /// ```
+    /// use index_tts_rs_asr::{AsrModel, AsrRuntime, Recognizer};
+    /// assert!(Recognizer::new(AsrModel::SenseVoice, AsrRuntime::Mlx).is_ok());
+    /// assert!(Recognizer::new(AsrModel::Parakeet, AsrRuntime::Mlx).is_err());
+    /// ```
+    pub fn new(model: AsrModel, runtime: AsrRuntime) -> Result<Self> {
+        if model.runs_on(runtime) {
+            Ok(Self { model, runtime })
+        } else {
+            Err(AsrError::invalid(format!(
+                "model `{model}` does not run on the `{runtime}` runtime"
+            )))
+        }
+    }
+
+    /// The pinned repositories and files the recognizer loads.
+    #[must_use]
+    pub const fn sources(self) -> &'static [ModelSource] {
+        match (self.runtime, self.model) {
+            (AsrRuntime::Onnx, AsrModel::SenseVoice) => SENSE_VOICE_ONNX_SOURCES,
+            (AsrRuntime::Onnx, AsrModel::Paraformer) => PARAFORMER_ONNX_SOURCES,
+            (AsrRuntime::Onnx, AsrModel::Parakeet) => PARAKEET_ONNX_SOURCES,
+            (AsrRuntime::Mlx, AsrModel::SenseVoice) => SENSE_VOICE_MLX_SOURCES,
+            (AsrRuntime::Mlx, AsrModel::Paraformer | AsrModel::Parakeet) => &[],
+        }
+    }
+
+    /// The repository holding the weights (the first source).
+    #[must_use]
+    pub fn primary(self) -> ModelSource {
+        self.sources().first().copied().unwrap_or(ModelSource {
+            repo: "",
+            revision: "",
+            files: &[],
+        })
+    }
+
+    /// Download size in bytes.
+    ///
+    /// ```
+    /// use index_tts_rs_asr::{AsrModel, AsrRuntime, Recognizer};
+    /// let onnx = Recognizer::new(AsrModel::SenseVoice, AsrRuntime::Onnx)?;
+    /// assert!(onnx.total_bytes() > 200 * 1024 * 1024);
+    /// # Ok::<(), index_tts_rs_asr::AsrError>(())
+    /// ```
+    #[must_use]
+    pub fn total_bytes(self) -> u64 {
+        self.sources()
+            .iter()
+            .flat_map(|source| source.files)
+            .map(|file| file.size)
+            .sum()
+    }
+}
+
+impl fmt::Display for Recognizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.model, self.runtime)
+    }
+}
+
 impl fmt::Display for AsrModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -222,26 +380,46 @@ impl FromStr for AsrModel {
     }
 }
 
-/// A resolved model snapshot whose files all have their recorded sizes.
+/// A resolved recognizer whose files all exist with their recorded sizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelFiles {
-    /// The model.
-    pub model: AsrModel,
-    /// Snapshot directory.
-    pub dir: PathBuf,
+    /// The recognizer.
+    pub recognizer: Recognizer,
+    /// Snapshot directory of each source, in [`Recognizer::sources`] order.
+    pub dirs: Vec<PathBuf>,
 }
 
 impl ModelFiles {
-    /// Path of `name` inside the snapshot, as UTF-8 (sherpa-onnx takes strings).
+    /// Path of file `name` in whichever source holds it.
     ///
     /// # Errors
     ///
-    /// Returns [`AsrError::ModelUnavailable`] for a path that is not valid UTF-8.
+    /// Returns [`AsrError::ModelUnavailable`] when no source of the recognizer has the file.
+    pub fn file(&self, name: &str) -> Result<PathBuf> {
+        self.recognizer
+            .sources()
+            .iter()
+            .zip(&self.dirs)
+            .find(|(source, _)| source.files.iter().any(|file| file.name == name))
+            .map(|(_, dir)| dir.join(name))
+            .ok_or_else(|| {
+                AsrError::model(
+                    self.recognizer.model.as_str(),
+                    format!("`{name}` is not one of its files"),
+                )
+            })
+    }
+
+    /// [`Self::file`] as UTF-8 (sherpa-onnx takes strings).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AsrError::ModelUnavailable`] for an unknown file or a path that is not UTF-8.
     pub fn path(&self, name: &str) -> Result<String> {
-        let path = self.dir.join(name);
+        let path = self.file(name)?;
         path.to_str().map(str::to_owned).ok_or_else(|| {
             AsrError::model(
-                self.model.as_str(),
+                self.recognizer.model.as_str(),
                 format!("path `{}` is not valid UTF-8", path.display()),
             )
         })
@@ -275,36 +453,44 @@ pub fn hub_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Snapshot directory of `model` under one Hub cache root.
+/// Snapshot directory of `source` under one Hub cache root.
 #[must_use]
-pub fn snapshot_dir(root: &Path, model: AsrModel) -> PathBuf {
-    root.join(format!("models--{}", model.repo().replace('/', "--")))
+pub fn snapshot_dir(root: &Path, source: &ModelSource) -> PathBuf {
+    root.join(format!("models--{}", source.repo.replace('/', "--")))
         .join("snapshots")
-        .join(model.revision())
+        .join(source.revision)
 }
 
-/// Whether every file of `model` exists in `dir` with its recorded size.
+/// Whether every file of `source` exists in `dir` with its recorded size.
 #[must_use]
-pub fn is_complete(dir: &Path, model: AsrModel) -> bool {
-    model.files().iter().all(|file| {
+pub fn is_complete(dir: &Path, source: &ModelSource) -> bool {
+    source.files.iter().all(|file| {
         dir.join(file.name)
             .metadata()
             .is_ok_and(|meta| meta.len() == file.size)
     })
 }
 
-/// Finds a complete cached snapshot of `model`.
+/// Finds a complete cached snapshot of every source of `recognizer`.
 ///
 /// # Errors
 ///
-/// Returns [`AsrError::ModelUnavailable`] when no Hub cache root holds every file.
-pub fn resolve(model: AsrModel) -> Result<ModelFiles> {
-    hub_roots()
+/// Returns [`AsrError::ModelUnavailable`] when some source is missing from every Hub cache root.
+pub fn resolve(recognizer: Recognizer) -> Result<ModelFiles> {
+    let roots = hub_roots();
+    let dirs = recognizer
+        .sources()
         .iter()
-        .map(|root| snapshot_dir(root, model))
-        .find(|dir| is_complete(dir, model))
-        .map(|dir| ModelFiles { model, dir })
-        .ok_or_else(|| AsrError::model(model.as_str(), "not downloaded"))
+        .map(|source| {
+            roots
+                .iter()
+                .map(|root| snapshot_dir(root, source))
+                .find(|dir| is_complete(dir, source))
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|dirs| !dirs.is_empty())
+        .ok_or_else(|| AsrError::model(recognizer.model.as_str(), "not downloaded"))?;
+    Ok(ModelFiles { recognizer, dirs })
 }
 
 #[cfg(feature = "recognizer")]
@@ -319,56 +505,58 @@ mod download {
     use tokio::{fs::File, io::AsyncReadExt};
     use tracing::info;
 
-    use super::{AsrModel, ModelFile, ModelFiles, resolve};
+    use super::{ModelFile, ModelFiles, Recognizer, resolve};
     use crate::error::{AsrError, Result};
 
     /// Bytes hashed per read when checking a download.
     const DIGEST_CHUNK_BYTES: usize = 4 << 20;
 
-    /// Resolves `model` from the cache, downloading its pinned revision first when missing.
+    /// Resolves `recognizer` from the cache, downloading its pinned files first when missing.
     /// Returns the files and whether they were downloaded now.
     ///
     /// # Errors
     ///
     /// Returns [`AsrError::ModelUnavailable`] when the download fails or a downloaded file does
     /// not match its recorded size and digest.
-    pub async fn ensure(model: AsrModel) -> Result<(ModelFiles, bool)> {
-        if let Ok(files) = resolve(model) {
+    pub async fn ensure(recognizer: Recognizer) -> Result<(ModelFiles, bool)> {
+        if let Ok(files) = resolve(recognizer) {
             return Ok((files, false));
         }
-        let name = model.as_str();
+        let name = recognizer.model.as_str();
         let client = HFClient::new()
             .map_err(|err| AsrError::model(name, format!("Hugging Face client: {err}")))?;
-        let (owner, repo) = split_id(model.repo());
-        let hub = client.model(owner, repo);
         info!(
             model = name,
-            bytes = model.total_bytes(),
+            runtime = recognizer.runtime.as_str(),
+            bytes = recognizer.total_bytes(),
             "Downloading speech recognition model"
         );
-        for file in model.files() {
-            let path = hub
-                .download_file()
-                .filename(file.name)
-                .revision(model.revision())
-                .send()
-                .await
-                .map_err(|err| {
-                    AsrError::model(
-                        name,
-                        format!("download of `{}` from `{}`: {err}", file.name, model.repo()),
-                    )
-                })?;
-            verify(model, *file, &path).await?;
+        for source in recognizer.sources() {
+            let (owner, repo) = split_id(source.repo);
+            let hub = client.model(owner, repo);
+            for file in source.files {
+                let path = hub
+                    .download_file()
+                    .filename(file.name)
+                    .revision(source.revision)
+                    .send()
+                    .await
+                    .map_err(|err| {
+                        AsrError::model(
+                            name,
+                            format!("download of `{}` from `{}`: {err}", file.name, source.repo),
+                        )
+                    })?;
+                verify(name, *file, &path).await?;
+            }
         }
-        Ok((resolve(model)?, true))
+        Ok((resolve(recognizer)?, true))
     }
 
-    async fn verify(model: AsrModel, file: ModelFile, path: &Path) -> Result<()> {
+    async fn verify(model: &'static str, file: ModelFile, path: &Path) -> Result<()> {
         let shown = path.display().to_string();
-        let unreadable = |err: io::Error| {
-            AsrError::model(model.as_str(), format!("cannot read `{shown}`: {err}"))
-        };
+        let unreadable =
+            |err: io::Error| AsrError::model(model, format!("cannot read `{shown}`: {err}"));
         let mut reader = File::open(path).await.map_err(unreadable)?;
         let mut hasher = Hasher::new();
         let mut buf = vec![0u8; DIGEST_CHUNK_BYTES];
@@ -384,7 +572,7 @@ mod download {
             return Ok(());
         }
         Err(AsrError::model(
-            model.as_str(),
+            model,
             format!(
                 "`{shown}` does not match its recorded digest; delete the model's directory in \
                  the Hugging Face cache and retry"
@@ -400,7 +588,7 @@ mod tests {
     use rstest::rstest;
     use tempfile::tempdir;
 
-    use super::{AsrModel, SpokenLanguage, is_complete, snapshot_dir};
+    use super::{AsrModel, AsrRuntime, Recognizer, SpokenLanguage, is_complete, snapshot_dir};
 
     #[rstest]
     #[case(SpokenLanguage::Zh, AsrModel::Paraformer)]
@@ -438,12 +626,24 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     fn test_should_treat_a_size_mismatch_as_missing() -> io::Result<()> {
         let root = tempdir()?;
-        let dir = snapshot_dir(root.path(), AsrModel::Parakeet);
+        let source = Recognizer::new(AsrModel::Parakeet, AsrRuntime::Onnx)
+            .map_err(io::Error::other)?
+            .primary();
+        let dir = snapshot_dir(root.path(), &source);
         fs::create_dir_all(&dir)?;
-        for file in AsrModel::Parakeet.files() {
+        for file in source.files {
             fs::write(dir.join(file.name), b"short")?;
         }
-        assert!(!is_complete(&dir, AsrModel::Parakeet));
+        assert!(!is_complete(&dir, &source));
         Ok(())
+    }
+
+    #[test]
+    fn test_should_list_mlx_sources_only_for_ported_models() {
+        let mlx = Recognizer::new(AsrModel::SenseVoice, AsrRuntime::Mlx);
+        assert!(mlx.is_ok_and(|r| r.sources().len() == 2 && r.total_bytes() > 400_000_000));
+        assert!(Recognizer::new(AsrModel::Parakeet, AsrRuntime::Mlx).is_err());
+        assert_eq!("mlx".parse::<AsrRuntime>().ok(), Some(AsrRuntime::Mlx));
+        assert!("cuda".parse::<AsrRuntime>().is_err());
     }
 }

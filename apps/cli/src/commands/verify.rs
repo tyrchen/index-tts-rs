@@ -46,6 +46,10 @@ pub struct VerifyArgs {
     /// yue and ja), `parakeet` (English default).
     #[arg(long, short = 'm')]
     model: Option<String>,
+    /// Recognizer runtime: `onnx` (sherpa-onnx on the CPU, default) or `mlx` (Apple GPU;
+    /// `sense-voice` only).
+    #[arg(long)]
+    runtime: Option<String>,
     /// Condition the aligner on a registered voice instead of the recording itself.
     #[arg(long, short = 'v', conflicts_with = "voice_file")]
     voice: Option<String>,
@@ -87,6 +91,7 @@ pub async fn run(config: EngineConfig, args: VerifyArgs, output: OutputMode) -> 
         .build();
     job.lang.clone_from(&args.lang);
     job.model.clone_from(&args.model);
+    job.runtime.clone_from(&args.runtime);
     job.voice.clone_from(&args.voice);
     job.voice_file.clone_from(&args.voice_file);
     job.resolve_paths(&env::current_dir().context("cannot read current directory")?)?;

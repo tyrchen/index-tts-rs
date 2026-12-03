@@ -30,6 +30,25 @@ pub const FBANK_MEL_FLOOR: f64 = 1.192_092_955_078_125e-7;
 pub const W2V_STRIDE: usize = 2;
 
 static POVEY_WINDOW_400: LazyLock<Vec<f64>> = LazyLock::new(|| povey_window(FBANK_FRAME_LEN));
+static HAMMING_WINDOW_400: LazyLock<Vec<f64>> = LazyLock::new(|| hamming_window(FBANK_FRAME_LEN));
+
+/// The non-zero bin range of each Kaldi Mel filter (each covers a few dozen of the 257 bins),
+/// so the projection skips the zeros.
+static KALDI_MEL_SUPPORT_80: LazyLock<Vec<(usize, usize)>> = LazyLock::new(|| {
+    KALDI_MEL_FILTERS_80
+        .as_chunks::<FBANK_FREQ_BINS>()
+        .0
+        .iter()
+        .map(|row| {
+            let first = row.iter().position(|&w| w != 0.0).unwrap_or(0);
+            let end = row
+                .iter()
+                .rposition(|&w| w != 0.0)
+                .map_or(first, |last| last + 1);
+            (first, end)
+        })
+        .collect()
+});
 
 static KALDI_MEL_FILTERS_80: LazyLock<Vec<f64>> = LazyLock::new(|| {
     kaldi_mel_filter_bank(
@@ -40,6 +59,26 @@ static KALDI_MEL_FILTERS_80: LazyLock<Vec<f64>> = LazyLock::new(|| {
         FBANK_SAMPLE_RATE,
     )
 });
+
+/// Analysis window of a Kaldi filterbank frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum FbankWindow {
+    /// Kaldi's default Povey window (Hann raised to 0.85): `CAMPPlus`, `w2v-bert-2.0`.
+    #[default]
+    Povey,
+    /// Hamming window: the `FunASR` front end (`SenseVoice`, `Paraformer`, FSMN-VAD).
+    Hamming,
+}
+
+impl FbankWindow {
+    fn coefficients(self) -> &'static [f64] {
+        match self {
+            Self::Povey => &POVEY_WINDOW_400,
+            Self::Hamming => &HAMMING_WINDOW_400,
+        }
+    }
+}
 
 /// Raw Kaldi log-Mel filterbank matrix of shape `[num_frames, 80]`.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,8 +139,33 @@ pub struct W2vFeaturesOutput {
 /// assert_eq!(fbank.num_mels, 80);
 /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
 /// ```
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 pub fn kaldi_fbank(audio_16k: &[f32], scale_int16: bool) -> Result<KaldiFbank> {
+    kaldi_fbank_windowed(audio_16k, scale_int16, FbankWindow::Povey)
+}
+
+/// [`kaldi_fbank`] with another analysis `window` (`snip_edges`, no dither, `0.97`
+/// preemphasis, 20 Hz – Nyquist, power spectrum).
+///
+/// # Errors
+///
+/// Returns [`IndexTtsError::Dsp`] if `audio_16k` has fewer than `400` samples (25 ms).
+///
+/// # Examples
+///
+/// ```
+/// use index_tts_rs_core::dsp::fbank::{FbankWindow, kaldi_fbank_windowed};
+///
+/// let audio: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.03).sin() * 0.1).collect();
+/// let fbank = kaldi_fbank_windowed(&audio, true, FbankWindow::Hamming)?;
+/// assert_eq!(fbank.num_frames, 98);
+/// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
+/// ```
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+pub fn kaldi_fbank_windowed(
+    audio_16k: &[f32],
+    scale_int16: bool,
+    window: FbankWindow,
+) -> Result<KaldiFbank> {
     if audio_16k.len() < FBANK_FRAME_LEN {
         return Err(IndexTtsError::Dsp {
             message: format!(
@@ -120,8 +184,9 @@ pub fn kaldi_fbank(audio_16k: &[f32], scale_int16: bool) -> Result<KaldiFbank> {
     let mut fft_out = r2c.make_output_vec();
     let mut scratch = r2c.make_scratch_vec();
 
-    let window = &*POVEY_WINDOW_400;
+    let window = window.coefficients();
     let mel_filters = &*KALDI_MEL_FILTERS_80;
+    let mel_support = &*KALDI_MEL_SUPPORT_80;
     let mut frame_buf = [0.0_f64; FBANK_FRAME_LEN];
     let mut power_spec = [0.0_f64; FBANK_FREQ_BINS];
     let mut out = Vec::with_capacity(num_frames.saturating_mul(FBANK_NUM_MELS));
@@ -173,9 +238,16 @@ pub fn kaldi_fbank(audio_16k: &[f32], scale_int16: bool) -> Result<KaldiFbank> {
         }
 
         // 4. Project onto 80 Kaldi Mel filters and take log
-        for mel_row in mel_filters.as_chunks::<FBANK_FREQ_BINS>().0 {
+        for (mel_row, &(first, end)) in mel_filters
+            .as_chunks::<FBANK_FREQ_BINS>()
+            .0
+            .iter()
+            .zip(mel_support)
+        {
             let mut energy = 0.0_f64;
-            for (&w, &p) in mel_row.iter().zip(power_spec.iter()) {
+            let weights = mel_row.get(first..end).unwrap_or_default();
+            let powers = power_spec.get(first..end).unwrap_or_default();
+            for (&w, &p) in weights.iter().zip(powers) {
                 energy = w.mul_add(p, energy);
             }
             let log_e = energy.max(FBANK_MEL_FLOOR).ln() as f32;
@@ -329,6 +401,14 @@ pub fn w2v_features(audio_16k: &[f32]) -> Result<W2vFeaturesOutput> {
         num_frames: out_frames,
         feature_dim: mels * W2V_STRIDE,
     })
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn hamming_window(window_length: usize) -> Vec<f64> {
+    let denom = (window_length.saturating_sub(1)) as f64;
+    (0..window_length)
+        .map(|n| 0.54 - 0.46 * (2.0 * PI * (n as f64) / denom).cos())
+        .collect()
 }
 
 #[allow(clippy::cast_precision_loss)]

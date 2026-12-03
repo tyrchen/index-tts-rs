@@ -1835,14 +1835,19 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-asr"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "anyhow",
  "arc-swap",
  "blake3",
  "flume",
+ "half",
  "hf-hub",
+ "index-tts-rs-core",
+ "mlx-rs",
  "pinyin",
  "rstest",
+ "serde_json",
  "sherpa-onnx",
  "tempfile",
  "thiserror 2.0.21",
@@ -1852,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1876,7 +1881,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "approx",
  "arc-swap",
@@ -1909,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-director"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "config",
  "index-tts-rs-core",
@@ -1926,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1948,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-service"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "index-tts-rs-asr",

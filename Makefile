@@ -183,6 +183,18 @@ asr-eval:
 	@$(ASR_EVAL_UV) itts "$(ASR_EVAL_MANIFEST)" "$(ASR_EVAL_DIR)verify-sense-voice.json" --model sense-voice $(ASR_EVAL_ARGS)
 	@$(ASR_EVAL_UV) report "$(ASR_EVAL_MANIFEST)" --verify "$(ASR_EVAL_DIR)verify.json" --alt "$(ASR_EVAL_DIR)verify-sense-voice.json" --alt-label "verify (sense-voice)" --whisper "$(ASR_EVAL_DIR)whisper.json" --out "$(ASR_EVAL_DIR)asr-report.json"
 
+# MLX vs ONNX SenseVoice on the same manifest: token agreement of the recognized units and the
+# detection rate of each runtime (clade:RFC-51 P0 gate: agreement >= 99%, detection not lower).
+asr-eval-mlx:
+	@$(ASR_EVAL_UV) itts "$(ASR_EVAL_MANIFEST)" "$(ASR_EVAL_DIR)verify-sv-onnx.json" --model sense-voice --runtime onnx $(ASR_EVAL_ARGS)
+	@$(ASR_EVAL_UV) itts "$(ASR_EVAL_MANIFEST)" "$(ASR_EVAL_DIR)verify-sv-mlx.json" --model sense-voice --runtime mlx $(ASR_EVAL_ARGS)
+	@$(ASR_EVAL_UV) agree "$(ASR_EVAL_MANIFEST)" "$(ASR_EVAL_DIR)verify-sv-onnx.json" "$(ASR_EVAL_DIR)verify-sv-mlx.json" --a-label onnx --b-label mlx --out "$(ASR_EVAL_DIR)agreement.json"
+
+# Warm recognition time per file in one process: make asr-bench ASR_BENCH_ARGS="--runtime mlx
+# --model sense-voice --runs 10 a.wav".
+asr-bench:
+	@cargo run --release --locked -q -p index-tts-rs-asr --example asr_bench -- $(ASR_BENCH_ARGS)
+
 check-agent-sync:
 	@cmp -s CLAUDE.md AGENTS.md || { \
 		echo "AGENTS.md must stay in sync with CLAUDE.md"; \
@@ -250,4 +262,4 @@ release: release-check
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build install install-skill serve test test-nextest lint fmt audit bench generate-fixtures update-cmudict align-eval asr-eval check-agent-sync doc smoke verify-models check-release-tag package release-check release-artifacts publish release update-submodule
+.PHONY: build install install-skill serve test test-nextest lint fmt audit bench generate-fixtures update-cmudict align-eval asr-eval asr-eval-mlx asr-bench check-agent-sync doc smoke verify-models check-release-tag package release-check release-artifacts publish release update-submodule

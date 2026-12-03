@@ -95,6 +95,7 @@ CLI / daemon / MCP
 - 解析：在 Hugging Face 缓存（`HF_HUB_CACHE` / `HF_HOME` / `~/.cache/huggingface/hub`，与 core 相同的候选目录）里找固定提交的快照，每个文件大小必须相符。
 - **首次使用时下载**（`hf-hub`，固定 revision，与 `itts models pull` 同一个客户端）：下载完对每个文件做 BLAKE3 校验（摘要编进二进制），不符报 `MODEL_UNAVAILABLE` 并提示删掉该模型的缓存目录重试。之后每次解析只核对大小。下载在调用方的 async 任务里完成，不占 actor 线程；daemon 里第一次 `listen` 会多花下载时间（日志记一行开始下载），结果里 `modelDownloaded: true`。
 - 不发送任何用户标识：请求头只有 `hf-hub` 自己的 User-Agent（以及用户已配置的 HF token，与模型下载一致）。
+- 每个识别器是 `(model, runtime)` 一对（`Recognizer`）。上表是 `onnx` 运行时（缺省）；`mlx` 运行时的文件见 §13.2。
 
 ## 6. 稿件比对（`index-tts-rs-asr::compare`）
 
@@ -179,7 +180,7 @@ itts verify <AUDIO> (--text <TEXT> | --stdin) [--lang <CODE>] [--model …]
 }
 ```
 
-`recognizer.version` 是比对 / 后处理规则的主版本（reshape 缓存键用 `name/version/model`）。SenseVoice 识别出的语言不输出（sherpa-onnx 的 Rust 结果类型不带它）。
+`recognizer.version` 是比对 / 后处理规则的主版本（reshape 缓存键用 `name/version/model`）。`recognizer.name` 是运行时引擎：`sherpa-onnx` 或 `mlx`。sherpa-onnx 的 Rust 结果类型不带 SenseVoice 的标签，ONNX 运行时不输出它们；MLX 的 `sense-voice` 另外输出整段录音的 `language`、`emotion`、`event`（各为 `{label, score}`，见 §13.3）。
 
 ### 7.3 `VerifyResult`（`itts schema verify-result`）
 
@@ -278,3 +279,47 @@ itts verify <AUDIO> (--text <TEXT> | --stdin) [--lang <CODE>] [--model …]
 速度：≤ 10 s 的句子 `verify` 平均 173 ms、P95 294 ms（对齐与识别并行；whisper-cli 每句 536 ms）。模型：Paraformer 232 MiB、SenseVoice 228 MiB、Parakeet 631 MiB，首次使用时下载。
 
 过关线（评测文档 §1，评测前定下：中文口吃召回 ≥ 90% 且含回归样本；其余错误合计不低于 whisper 与 align；干净句 `warning` 误报 ≤ 5%；≤ 10 s 的句子 ≤ 0.3 s）全部通过：**go**。
+
+## 13. MLX 运行时（clade:RFC-51 P0）
+
+### 13.1 目标与边界
+
+- `listen` / `verify` 增加 `runtime` 字段（CLI `--runtime onnx|mlx`），缺省 `onnx`。`mlx` 在 Apple GPU 上运行 `FunASR` 官方 GGUF 权重，P0 只移植 `sense-voice`（`paraformer` 在 P1，`parakeet` 不移植）。不支持的组合报 `INVALID_ARGUMENT`。
+- 缺省仍是 ONNX：RFC-51 的风险表规定 MLX 与 ONNX 不一致时 `verify` 继续用 ONNX，MLX 给 `scan`（P1）用。评测结果见 §13.5。
+- MLX 计算在识别 actor 的工作线程上、它自己的 GPU stream 里（`mlx_rs::with_stream`），不与合成引擎的 MLX actor 共用命令队列；`verify` 的对齐（合成 actor）和识别（识别 actor）照旧并行。
+
+### 13.2 权重与文件
+
+| 运行时 | `model` | 仓库 / 固定提交 | 文件（字节） | 许可 |
+|---|---|---|---|---|
+| `mlx` | `sense-voice` | `FunAudioLLM/SenseVoiceSmall-GGUF` @ `90c1c619` | `sensevoice-small-f16.gguf` 470 197 600 | Apache-2.0（GGUF 打包）；权重本身遵循 FunASR 模型许可 |
+| `mlx` | `sense-voice` | `FunAudioLLM/SenseVoiceSmall` @ `3847d57b` | `am.mvn` 11 203 | FunASR 模型许可（`model_license`） |
+
+- GGUF 里的 `cmvn` 张量是坏的（`shift` 只有 1 个值），所以 CMVN 取官方仓库的 `am.mvn`；两份文件都按 §5 的规则固定提交、BLAKE3 校验、首次使用时下载。
+- 选 f16 GGUF 而不是 q8：评测里 f16 与 f32 计算的输出逐字相同，q8 省不了多少时间（瓶颈是 kernel 数而不是带宽）。`Linear` 仍能加载 `Q8_0` 张量（转成 MLX 8-bit、group 32 的仿射量化），以后换 q8 只改文件表。
+
+### 13.3 模型
+
+- 前端：Kaldi fbank（80 维，Hamming 窗，样本按 16-bit 量纲 ×32768，预加重 0.97，去直流，snip edges），LFR(7, 6)（左边重复首帧 3 次），CMVN `(x + shift) × scale`。`index-tts-rs-core` 的 `kaldi_fbank_windowed` 提供 Hamming 窗；Mel 投影只算每个滤波器的非零区间（10 s 音频 12 ms → 1.3 ms，合成侧的 Povey 窗 fbank 一并受益）。
+- 编码器：4 个 query embedding（语言 `auto` = 0、1、2、`woitn` = 15）拼在特征前面，乘 `sqrt(512)` 加正弦位置编码（位置从 1 起，前半 sin、后半 cos）；SAN-M 50 层（第一层 560 → 512，没有注意力残差）+ `after_norm` + 20 层 `tp_encoders` + `tp_norm`。SAN-M 层：pre-norm，融合的 `q|k|v` 投影，4 头 `scaled_dot_product_attention`，FSMN（对 `v` 做 kernel 11 的 depthwise conv1d 加 `v`）加到 `linear_out` 的输出上，FFN `w_2(relu(w_1))`。
+- 解码：CTC 贪心。前 4 帧是标签：第 1 帧在语言 token 里取最大（`zh`、`en`、`yue`、`ja`、`ko`、`nospeech` 等），第 2 帧在情绪 token 里取（`neutral`、`happy`、`sad`、`angry`、`fearful`、`disgusted`、`surprised`、`other`、`unknown`），第 3 帧在事件 token 里取（`speech`、`bgm`、`laughter`、`applause`、`cry`、`sneeze`、`breath`、`cough`、`sing`、`speech_noise`、`unknown`）；`score` 是同类 token 内 softmax 后的概率。标签 id 从 GGUF 的 `sv.vocab` 按文字识别，不写死。其余帧每段相同的非空 id 出一个 token，起点 `0.06 × (帧 − 4)` s，之后走 §4.1 的后处理（与 ONNX 相同）。
+- 加载后用 1 s 静音跑一遍，把权重读进 GPU、把 kernel 编译好，第一次请求不付这笔钱。
+
+### 13.4 输出与协议
+
+- `ListenResult` 增加可选的 `language` / `emotion` / `event`（`RecognizedTag {label, score}`），只有 MLX `sense-voice` 给出；`verify` 的 `heard` 同样带它们。`RecognizerInfo` 的 `repo` / `revision` 是该运行时的主权重仓库。
+- `ListenJob` / `VerifyJob` 增加 `runtime`；daemon 协议升到 v6（旧 daemon 不认识新字段）。`itts daemon status` 的 `asr.loaded` 列 `model (runtime)`；`itts doctor` 按 `(model, runtime)` 报缓存情况。
+- `make asr-eval-mlx`：同一份 manifest 上 ONNX 与 MLX `sense-voice` 各跑一遍 `verify`，`asr_eval.py agree` 给出 token 一致率、两边的检出数和对稿件的单位错误率。`make asr-bench`：一个进程里对文件重复识别，输出每次的识别耗时。
+
+### 13.5 验收（352 句评测集重建版，353 句；Apple M5 Pro）
+
+| 指标 | 结果 | 门槛 |
+|---|---|---|
+| token 一致率，MLX f16 vs ONNX int8（同一重采样） | 0.9893（中 0.9894，英 0.9888） | ≥ 0.99 |
+| 同上，MLX f16 vs 同一导出的 ONNX fp32 | 0.9954 | — |
+| 参照：ONNX int8 vs ONNX fp32 | 0.9906 | — |
+| 检出（`warning` 及以上），每个语言 × 类型 | ONNX 62、MLX 62，逐格相同 | 不降 |
+| 干净句对稿件的单位错误率 | ONNX 0.0563、MLX 0.0563 | — |
+| 10 s 音频识别耗时（warm，50 次） | 中位 28.3 ms、最快 23.6 ms（ONNX 292.6 ms）；测时 GPU 被别的任务占用 ~95% | ≤ 30 ms |
+
+int8 量化本身就让 ONNX 与它的 fp32 原版只有 99.06% 一致，MLX 与 int8 的 98.93% 落在这个噪声里；对未量化的参照，MLX 是 99.54%。检出和错误率与 ONNX 完全相同。按 RFC-51 风险表，`verify` 缺省继续用 ONNX，MLX 作为可选运行时和 `scan` 的后端。
