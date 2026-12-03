@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented here.
 
+## 0.5.0
+
+- Added an MLX runtime for speech recognition (clade:RFC-51 P0): `itts listen`
+  and `itts verify` take `--runtime onnx|mlx` (`runtime` in the job), and
+  `--model sense-voice --runtime mlx` runs SenseVoice-Small on the Apple GPU
+  from the official FunASR GGUF weights (downloaded on first use, pinned and
+  BLAKE3-checked). A 10 s recording takes about 25–30 ms instead of about
+  290 ms; on the 353-line evaluation it finds exactly what ONNX finds. The
+  MLX recognizer also reports the recording's `language`, `emotion` and
+  audio `event`. ONNX stays the default runtime.
+- `recognizer.name` is now the runtime engine (`sherpa-onnx` or `mlx`);
+  `itts daemon status` lists loaded recognizers as `model (runtime)`. The
+  daemon protocol is now 6; restart a running daemon after upgrading.
+- The Kaldi filterbank projects onto each Mel filter's non-zero bins only
+  (about 9× faster), and accepts a Hamming window.
+- Added `make asr-eval-mlx` (token agreement and detection of both runtimes)
+  and `make asr-bench` (warm recognition time per file).
+
 ## 0.4.0
 
 - Added `itts align`: force-align any recording (another TTS provider or a

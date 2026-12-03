@@ -162,3 +162,54 @@ make asr-eval ASR_EVAL_MANIFEST=target/asr-eval/manifest.jsonl
 ```
 
 `make asr-eval` 依次运行 `whisper`、`itts`（缺省模型）、`itts --model sense-voice` 与 `report`，结果写在 manifest 旁边。
+
+## 7. MLX 运行时（clade:RFC-51 P0，2026-12-03）
+
+`sense-voice` 有了第二个运行时：MLX 在 Apple GPU 上运行 `FunASR` 官方 GGUF（f16）权重（设计见 [`specs/itts-asr-design.md`](../../specs/itts-asr-design.md) §13）。验收：与 ONNX 后端 token 一致率 ≥ 99%，检出率不降，10 s 音频 ≤ 30 ms。
+
+**样本**：原来的 352 句 manifest 已经不在磁盘上，按 §2 的组成重建为 353 句（干净 285：中 222、英 63；有错 68）。和 §2 的差异：Scribe 组 120 句（多 5 句，找不到原来的排除依据）；真实念错只找回 2 句（Gemini 把"用"念成 used、ElevenLabs 念错人名）；Gemini 英文改用 reshape 缓存里已有的 Aoede 句子（约 9 s，原来 4.2 s）；hard-mismatch 12 句全部用 itts 合成。
+
+**方法**：`make asr-eval-mlx`：两个运行时都用 `--model sense-voice`（英文也是），同一个 warm daemon、同一重采样；`asr_eval.py agree` 按 `heard.tokens` 的编辑距离算一致率。另用 sherpa-onnx Python 包跑同一导出的 int8 与 fp32 两个模型（ffmpeg 重采样），按汉字 / 英文词算一致率，作为量化噪声的参照。
+
+| 对比 | 一致率 |
+|---|---|
+| MLX f16 vs ONNX int8（itts，token） | **0.9893**（中 0.9894、英 0.9888） |
+| MLX f16 vs ONNX fp32（字 / 词） | 0.9954 |
+| ONNX int8 vs ONNX fp32（字 / 词） | 0.9906 |
+| MLX f16 vs ONNX int8（字 / 词，Python 解码） | 0.9887 |
+| ONNX int8：itts vs Python（只差重采样） | 0.9928 |
+
+| 语言 / 类型 | 句数 | 一致率 | 检出 ONNX | 检出 MLX |
+|---|---|---|---|---|
+| 中 / 干净 | 222 | 0.9895 | 2 | 2 |
+| 中 / 口吃 | 13 | 0.9948 | 13 | 13 |
+| 中 / 漏念 | 16 | 0.9840 | 15 | 15 |
+| 中 / 多念 | 5 | 0.9897 | 1 | 1 |
+| 中 / 替换 | 9 | 1.0000 | 6 | 6 |
+| 中 / 数字值不同 | 7 | 0.9846 | 7 | 7 |
+| 中 / 数字读法不同 | 4 | 1.0000 | 0 | 0 |
+| 中 / 真实念错 | 1 | 0.9091 | 1 | 1 |
+| 英 / 干净 | 63 | 0.9895 | 10 | 10 |
+| 英 / 有错 | 13 | — | 7 | 7 |
+| **合计** | 353 | **0.9893** | **62** | **62** |
+
+干净句对稿件的单位错误率（汉字 / 英文词）：ONNX 0.0563、MLX 0.0563（中 0.0542 / 0.0549，英 0.0639 / 0.0615）。
+
+| 速度（warm，Apple M5 Pro，测时 GPU 被其他任务占用 ~95%） | MLX f16 | MLX q8 | ONNX int8（CPU 4 线程） |
+|---|---|---|---|
+| 10.0 s 音频，中位 / 最快 | **28.3 / 23.6 ms** | 36.3 / 23.2 ms | 292.6 / 289.7 ms |
+| 14.8 s 音频，中位 | 28.9 ms | — | 426.9 ms |
+| 模型加载（含 1 s 预热） | 0.75–1.6 s | — | 0.4–0.6 s |
+
+**结论**：
+
+1. 不一致全是近音字（的 / 得、鹏 / 蓬、冥 / 溟）和个别英文词的拼写，没有一处改变检出：62 句检出逐格相同，错误率相同。MLX 与 int8 的 98.93% 比门槛低 0.07 个百分点，但 int8 量化本身就让 ONNX 与它的 fp32 原版只有 99.06% 一致，MLX 与未量化的 fp32 是 99.54%，所以差距来自 ONNX 的量化，而不是移植。f32 计算的输出与 f16 逐字相同。
+2. 10 s 音频中位 28.3 ms，比 ONNX 快约 10 倍；耗时大部分是固定开销（70 层编码器的 kernel 调度），音频变长增加得很少。q8 不更快。
+3. 按 RFC-51 风险表，`verify` 缺省继续用 ONNX；MLX 是可选运行时（`--runtime mlx`），并作为 `itts scan`（P1）的后端。
+
+复现：
+
+```bash
+make asr-eval-mlx ASR_EVAL_MANIFEST=~/.cache/index-tts-rs/asr-eval/manifest.jsonl ASR_EVAL_ARGS="--socket <daemon socket>"
+make asr-bench ASR_BENCH_ARGS="--runtime mlx --model sense-voice --runs 50 ten.wav"
+```

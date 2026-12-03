@@ -4,7 +4,7 @@ use std::{env, path::Path};
 
 use anyhow::Result;
 #[cfg(feature = "asr")]
-use index_tts_rs_asr::{AsrModel, models::resolve};
+use index_tts_rs_asr::{AsrModel, AsrRuntime, Recognizer, models::resolve};
 use index_tts_rs_core::{
     config::EngineConfig,
     models::{
@@ -255,13 +255,17 @@ async fn align_check(config: &EngineConfig) -> Check {
 /// failure.
 #[cfg(feature = "asr")]
 fn asr_check() -> Check {
-    let (cached, missing): (Vec<AsrModel>, Vec<AsrModel>) = AsrModel::ALL
-        .into_iter()
-        .partition(|model| resolve(*model).is_ok());
-    let names = |models: &[AsrModel]| {
-        models
+    let recognizers = AsrRuntime::ALL.into_iter().flat_map(|runtime| {
+        AsrModel::ALL
+            .into_iter()
+            .filter_map(move |model| Recognizer::new(model, runtime).ok())
+    });
+    let (cached, missing): (Vec<Recognizer>, Vec<Recognizer>) =
+        recognizers.partition(|recognizer| resolve(*recognizer).is_ok());
+    let names = |recognizers: &[Recognizer]| {
+        recognizers
             .iter()
-            .map(|model| model.as_str())
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ")
     };

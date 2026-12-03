@@ -212,7 +212,7 @@ impl Shared {
                 .asr
                 .loaded()
                 .iter()
-                .map(|model| model.as_str().to_owned())
+                .map(ToString::to_string)
                 .collect(),
         })
     }

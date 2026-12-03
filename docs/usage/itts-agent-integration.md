@@ -145,7 +145,8 @@ itts align --audio line.wav --lang en --text "The engine runs hot." --voice-file
 ## 3b. Hearing and checking a recording (`itts listen`, `itts verify`)
 
 `itts listen` transcribes a recording verbatim with a local, non-autoregressive recognizer
-(sherpa-onnx; no network after the first-use model download). Unlike Whisper it keeps stutters
+(sherpa-onnx on the CPU, or MLX on the GPU with `--runtime mlx`; no network after the first-use
+model download). Unlike Whisper it keeps stutters
 and repeats ("从北北边", "the the") and reads numbers back as spoken (no inverse text
 normalization). `itts verify` aligns the recording to its script and recognizes it at the same
 time, then reports where they differ.
@@ -154,6 +155,7 @@ time, then reports where they differ.
 itts listen line.wav --output json                      # Mandarin (Paraformer)
 itts listen take.mp3 --lang en --output json            # English (Parakeet)
 itts verify line.mp3 --lang zh --stdin --output json < say.txt
+itts listen clip.wav --model sense-voice --runtime mlx --output json   # GPU, plus tags
 ```
 
 ```jsonc
@@ -176,6 +178,13 @@ itts verify line.mp3 --lang zh --stdin --output json < say.txt
   also Mandarin and English), `parakeet` (default for `en`). `es` / `ar` have no local
   recognizer (`INVALID_ARGUMENT`). Each model downloads once from Hugging Face on first use
   (232 / 228 / 631 MiB, pinned revisions, BLAKE3-checked); `itts doctor` shows which are cached.
+- Runtimes: `onnx` (default; sherpa-onnx int8 exports on 4 CPU threads) and `mlx` (`--runtime
+  mlx`, `"runtime": "mlx"`; `sense-voice` only, from the official FunASR GGUF f16 weights, 449 MiB,
+  Apple GPU in the recognizer's own stream). MLX `sense-voice` recognizes 10 s in about 25–30 ms
+  instead of about 290 ms, agrees with the ONNX tokens 98.9% (the gap is the ONNX int8
+  quantization; 99.5% against the unquantized export) with the same findings, and also reports
+  `language`, `emotion` and `event` for the recording, each `{ "label", "score" }`
+  (`recognizer.name` is `mlx`). `verify` stays on ONNX unless asked.
 - Finding kinds: `repeat` (a stutter or re-read), `insertion`, `omission`, `substitution`, and
   `number` (a number read with another value; `2026年` read 两千零二十六年 is the same value
   and not reported). Script characters are compared by toneless pinyin, so a recognizer writing a

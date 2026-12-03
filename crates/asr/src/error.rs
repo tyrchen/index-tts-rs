@@ -37,6 +37,16 @@ pub enum AsrError {
     /// The recognizer worker thread is gone or failed.
     #[error("speech recognition worker: {0}")]
     Actor(String),
+    /// The MLX computation of a recognizer failed.
+    #[error("speech recognition failed: {0}")]
+    Inference(String),
+}
+
+#[cfg(feature = "recognizer")]
+impl From<mlx_rs::error::Exception> for AsrError {
+    fn from(err: mlx_rs::error::Exception) -> Self {
+        Self::Inference(err.to_string())
+    }
 }
 
 impl AsrError {

@@ -16,7 +16,7 @@ use index_tts_rs_service::{
 use serde::{Deserialize, Serialize};
 
 /// Protocol version; bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Maximum accepted request line length in bytes.
 pub const MAX_LINE_BYTES: usize = 256 * 1024;
 
@@ -162,7 +162,7 @@ pub struct LastError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AsrStatus {
-    /// Recognizer models resident in memory (`sense-voice`, `paraformer`, `parakeet`).
+    /// Recognizers resident in memory, as `model (runtime)` (`sense-voice (mlx)`).
     pub loaded: Vec<String>,
 }
 

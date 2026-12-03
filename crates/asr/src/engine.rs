@@ -1,9 +1,10 @@
-//! The recognizer actor: ONNX Runtime (via sherpa-onnx) on its own worker thread.
+//! The recognizer actor: ONNX Runtime (via sherpa-onnx) and MLX on one worker thread.
 //!
-//! The worker owns every loaded `OfflineRecognizer` and creates each one the first time its
-//! model is used; models stay resident until [`AsrEngine::evict`] or shutdown. Model files are
-//! resolved (and downloaded on first use) on the caller's async task, so a download never
-//! blocks recognition with another model.
+//! The worker owns every loaded recognizer (sherpa-onnx `OfflineRecognizer`s and MLX models) and
+//! creates each one the first time it is used; they stay resident until [`AsrEngine::evict`] or
+//! shutdown. MLX work runs in the worker's own GPU stream. Model files are resolved (and
+//! downloaded on first use) on the caller's async task, so a download never blocks recognition
+//! with another model.
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -27,7 +28,8 @@ use tracing::{debug, info};
 use crate::{
     ASR_SAMPLE_RATE,
     error::{AsrError, Result},
-    models::{AsrModel, ModelFiles, ensure, resolve},
+    mlx::{MlxModel, MlxStream, Tag},
+    models::{AsrModel, AsrRuntime, ModelFiles, Recognizer, ensure, resolve},
     tokens::{HeardToken, RawToken, heard_tokens},
 };
 
@@ -40,10 +42,16 @@ const CHANNEL_CAPACITY: usize = 32;
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Transcript {
-    /// Model that recognized the audio.
-    pub model: AsrModel,
+    /// Recognizer that recognized the audio.
+    pub recognizer: Recognizer,
     /// Recognized units in order.
     pub tokens: Vec<HeardToken>,
+    /// Spoken language the model detected (MLX `SenseVoice`).
+    pub language: Option<Tag>,
+    /// Speech emotion (MLX `SenseVoice`).
+    pub emotion: Option<Tag>,
+    /// Audio event (MLX `SenseVoice`).
+    pub event: Option<Tag>,
     /// Whether the model files were downloaded for this request.
     pub downloaded: bool,
     /// Milliseconds spent loading the model (0 when resident).
@@ -71,7 +79,7 @@ enum Command {
 pub struct AsrEngine {
     cmd_tx: Sender<Command>,
     running: Arc<AtomicBool>,
-    loaded: Arc<ArcSwap<Vec<AsrModel>>>,
+    loaded: Arc<ArcSwap<Vec<Recognizer>>>,
     downloads: Arc<Semaphore>,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -112,21 +120,26 @@ impl AsrEngine {
         self.running.load(Ordering::Acquire) && !self.cmd_tx.is_disconnected()
     }
 
-    /// Models currently resident in the worker.
+    /// Recognizers currently resident in the worker.
     #[must_use]
-    pub fn loaded(&self) -> Vec<AsrModel> {
+    pub fn loaded(&self) -> Vec<Recognizer> {
         self.loaded.load().as_ref().clone()
     }
 
-    /// Recognizes 16 kHz mono `samples` with `model`, downloading its files first when they
-    /// are not cached.
+    /// Recognizes 16 kHz mono `samples` with `recognizer`, downloading its files first when
+    /// they are not cached.
     ///
     /// # Errors
     ///
     /// Returns [`AsrError::ModelUnavailable`] when the model cannot be downloaded or loaded,
-    /// or [`AsrError::Actor`] when the worker has stopped.
-    pub async fn transcribe(&self, model: AsrModel, samples: Vec<f32>) -> Result<Transcript> {
-        let (files, downloaded) = self.files(model).await?;
+    /// [`AsrError::Inference`] when an MLX computation fails, or [`AsrError::Actor`] when the
+    /// worker has stopped.
+    pub async fn transcribe(
+        &self,
+        recognizer: Recognizer,
+        samples: Vec<f32>,
+    ) -> Result<Transcript> {
+        let (files, downloaded) = self.files(recognizer).await?;
         let (reply, reply_rx) = flume::bounded(1);
         self.cmd_tx
             .send_async(Command::Transcribe {
@@ -144,9 +157,10 @@ impl AsrEngine {
         Ok(transcript)
     }
 
-    /// Cached files of `model`; one download at a time, rechecking the cache after waiting.
-    async fn files(&self, model: AsrModel) -> Result<(ModelFiles, bool)> {
-        if let Ok(files) = resolve(model) {
+    /// Cached files of `recognizer`; one download at a time, rechecking the cache after
+    /// waiting.
+    async fn files(&self, recognizer: Recognizer) -> Result<(ModelFiles, bool)> {
+        if let Ok(files) = resolve(recognizer) {
             return Ok((files, false));
         }
         let _permit = self
@@ -154,10 +168,10 @@ impl AsrEngine {
             .acquire()
             .await
             .map_err(|_| AsrError::actor("model downloads are closed"))?;
-        ensure(model).await
+        ensure(recognizer).await
     }
 
-    /// Unloads every resident model; returns how many were loaded.
+    /// Unloads every resident recognizer; returns how many were loaded.
     ///
     /// # Errors
     ///
@@ -222,7 +236,7 @@ impl Drop for AsrEngine {
 
 #[allow(clippy::type_complexity)]
 fn spawn_worker(
-    loaded: Arc<ArcSwap<Vec<AsrModel>>>,
+    loaded: Arc<ArcSwap<Vec<Recognizer>>>,
 ) -> Result<(Sender<Command>, Arc<AtomicBool>, JoinHandle<()>)> {
     let (cmd_tx, cmd_rx) = flume::bounded(CHANNEL_CAPACITY);
     let running = Arc::new(AtomicBool::new(true));
@@ -231,7 +245,9 @@ fn spawn_worker(
         .name("index-tts-asr-worker".to_owned())
         .spawn(move || {
             Worker {
-                recognizers: BTreeMap::new(),
+                onnx: BTreeMap::new(),
+                mlx: BTreeMap::new(),
+                stream: None,
                 loaded,
             }
             .run(&cmd_rx);
@@ -242,8 +258,19 @@ fn spawn_worker(
 }
 
 struct Worker {
-    recognizers: BTreeMap<AsrModel, OfflineRecognizer>,
-    loaded: Arc<ArcSwap<Vec<AsrModel>>>,
+    onnx: BTreeMap<AsrModel, OfflineRecognizer>,
+    mlx: BTreeMap<AsrModel, MlxModel>,
+    /// GPU stream of every MLX computation, created on first MLX use.
+    stream: Option<MlxStream>,
+    loaded: Arc<ArcSwap<Vec<Recognizer>>>,
+}
+
+/// One recognition before token post-processing.
+struct Recognition {
+    raw: Vec<RawToken>,
+    language: Option<Tag>,
+    emotion: Option<Tag>,
+    event: Option<Tag>,
 }
 
 impl Worker {
@@ -258,8 +285,9 @@ impl Worker {
                     let _ = reply.send(self.transcribe(&files, &samples));
                 }
                 Command::Evict { reply } => {
-                    let count = self.recognizers.len();
-                    self.recognizers.clear();
+                    let count = self.onnx.len() + self.mlx.len();
+                    self.onnx.clear();
+                    self.mlx.clear();
                     self.publish();
                     let _ = reply.send(count);
                 }
@@ -272,8 +300,15 @@ impl Worker {
     }
 
     fn publish(&self) {
-        self.loaded
-            .store(Arc::new(self.recognizers.keys().copied().collect()));
+        let onnx = self.onnx.keys().map(|&model| Recognizer {
+            model,
+            runtime: AsrRuntime::Onnx,
+        });
+        let mlx = self.mlx.keys().map(|&model| Recognizer {
+            model,
+            runtime: AsrRuntime::Mlx,
+        });
+        self.loaded.store(Arc::new(onnx.chain(mlx).collect()));
     }
 
     #[allow(
@@ -281,41 +316,93 @@ impl Worker {
         reason = "sample counts stay far below f32 precision limits"
     )]
     fn transcribe(&mut self, files: &ModelFiles, samples: &[f32]) -> Result<Transcript> {
-        let model = files.model;
+        let recognizer = files.recognizer;
         let started = Instant::now();
-        let load_ms = match self.recognizers.entry(model) {
-            Entry::Occupied(_) => 0.0,
-            Entry::Vacant(slot) => {
-                let recognizer =
-                    OfflineRecognizer::create(&recognizer_config(files)?).ok_or_else(|| {
-                        AsrError::model(model.as_str(), "sherpa-onnx failed to load it")
-                    })?;
-                slot.insert(recognizer);
-                self.publish();
-                let ms = started.elapsed().as_secs_f64() * 1000.0;
-                info!(
-                    model = model.as_str(),
-                    load_ms = ms,
-                    "Loaded speech recognizer"
-                );
-                ms
+        let loaded_now = self.ensure_loaded(files)?;
+        let load_ms = if loaded_now {
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            info!(
+                model = recognizer.model.as_str(),
+                runtime = recognizer.runtime.as_str(),
+                load_ms = ms,
+                "Loaded speech recognizer"
+            );
+            ms
+        } else {
+            0.0
+        };
+        let t_recognize = Instant::now();
+        let recognition = match recognizer.runtime {
+            AsrRuntime::Onnx => self.recognize_onnx(recognizer.model, samples)?,
+            AsrRuntime::Mlx => self.recognize_mlx(recognizer.model, samples)?,
+        };
+        let recognize_ms = t_recognize.elapsed().as_secs_f64() * 1000.0;
+        let duration = samples.len() as f32 / ASR_SAMPLE_RATE as f32;
+        debug!(
+            model = recognizer.model.as_str(),
+            runtime = recognizer.runtime.as_str(),
+            tokens = recognition.raw.len(),
+            recognize_ms,
+            "Recognized audio"
+        );
+        Ok(Transcript {
+            recognizer,
+            tokens: heard_tokens(recognizer.model, &recognition.raw, duration),
+            language: recognition.language,
+            emotion: recognition.emotion,
+            event: recognition.event,
+            downloaded: false,
+            load_ms,
+            recognize_ms,
+        })
+    }
+
+    /// Loads the recognizer of `files` unless resident; returns whether it was loaded now.
+    fn ensure_loaded(&mut self, files: &ModelFiles) -> Result<bool> {
+        let model = files.recognizer.model;
+        let loaded = match files.recognizer.runtime {
+            AsrRuntime::Onnx => match self.onnx.entry(model) {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(slot) => {
+                    let recognizer = OfflineRecognizer::create(&recognizer_config(files)?)
+                        .ok_or_else(|| {
+                            AsrError::model(model.as_str(), "sherpa-onnx failed to load it")
+                        })?;
+                    slot.insert(recognizer);
+                    true
+                }
+            },
+            AsrRuntime::Mlx => {
+                let stream = self.stream.get_or_insert_with(MlxStream::new);
+                match self.mlx.entry(model) {
+                    Entry::Occupied(_) => false,
+                    Entry::Vacant(slot) => {
+                        slot.insert(stream.run(|| MlxModel::load(files))?);
+                        true
+                    }
+                }
             }
         };
+        if loaded {
+            self.publish();
+        }
+        Ok(loaded)
+    }
+
+    fn recognize_onnx(&self, model: AsrModel, samples: &[f32]) -> Result<Recognition> {
         let recognizer = self
-            .recognizers
+            .onnx
             .get(&model)
             .ok_or_else(|| AsrError::actor("recognizer missing after load"))?;
-        let t_recognize = Instant::now();
         let stream = recognizer.create_stream();
         stream.accept_waveform(i32::try_from(ASR_SAMPLE_RATE).unwrap_or(i32::MAX), samples);
         recognizer.decode(&stream);
         let result = stream
             .get_result()
             .ok_or_else(|| AsrError::model(model.as_str(), "the recognizer returned no result"))?;
-        let recognize_ms = t_recognize.elapsed().as_secs_f64() * 1000.0;
         let timestamps = result.timestamps.unwrap_or_default();
         let durations = result.durations.unwrap_or_default();
-        let raw: Vec<RawToken> = result
+        let raw = result
             .tokens
             .into_iter()
             .enumerate()
@@ -325,19 +412,29 @@ impl Worker {
                 duration: durations.get(i).copied(),
             })
             .collect();
-        let duration = samples.len() as f32 / ASR_SAMPLE_RATE as f32;
-        debug!(
-            model = model.as_str(),
-            tokens = raw.len(),
-            recognize_ms,
-            "Recognized audio"
-        );
-        Ok(Transcript {
-            model,
-            tokens: heard_tokens(model, &raw, duration),
-            downloaded: false,
-            load_ms,
-            recognize_ms,
+        Ok(Recognition {
+            raw,
+            language: None,
+            emotion: None,
+            event: None,
+        })
+    }
+
+    fn recognize_mlx(&self, model: AsrModel, samples: &[f32]) -> Result<Recognition> {
+        let recognizer = self
+            .mlx
+            .get(&model)
+            .ok_or_else(|| AsrError::actor("recognizer missing after load"))?;
+        let stream = self
+            .stream
+            .as_ref()
+            .ok_or_else(|| AsrError::actor("MLX stream missing after load"))?;
+        let out = stream.run(|| recognizer.recognize(samples))?;
+        Ok(Recognition {
+            raw: out.tokens,
+            language: out.language,
+            emotion: out.emotion,
+            event: out.event,
         })
     }
 }
@@ -350,7 +447,7 @@ fn recognizer_config(files: &ModelFiles) -> Result<OfflineRecognizerConfig> {
     model.num_threads = ASR_THREADS;
     model.provider = Some("cpu".to_owned());
     model.tokens = Some(files.path("tokens.txt")?);
-    match files.model {
+    match files.recognizer.model {
         AsrModel::SenseVoice => {
             model.sense_voice = OfflineSenseVoiceModelConfig {
                 model: Some(files.path("model.int8.onnx")?),
@@ -382,7 +479,7 @@ mod tests {
     use super::AsrEngine;
     use crate::{
         ASR_SAMPLE_RATE,
-        models::{AsrModel, resolve},
+        models::{AsrModel, AsrRuntime, Recognizer, resolve},
     };
 
     #[test]
@@ -396,24 +493,35 @@ mod tests {
         Ok(())
     }
 
-    /// Runs when `SenseVoice` is cached: a tone yields monotonic tokens inside the recording.
-    #[tokio::test]
+    /// Runs when the `SenseVoice` files of `runtime` are cached: a tone yields monotonic tokens
+    /// inside the recording.
     #[allow(clippy::cast_precision_loss)]
-    async fn test_should_recognize_with_a_cached_model() -> crate::Result<()> {
-        if resolve(AsrModel::SenseVoice).is_err() {
+    async fn recognize_a_tone(runtime: AsrRuntime) -> crate::Result<()> {
+        let recognizer = Recognizer::new(AsrModel::SenseVoice, runtime)?;
+        if resolve(recognizer).is_err() {
             return Ok(());
         }
         let engine = AsrEngine::start()?;
         let samples: Vec<f32> = (0..ASR_SAMPLE_RATE)
             .map(|i| 0.1 * (TAU * 220.0 * i as f32 / ASR_SAMPLE_RATE as f32).sin())
             .collect();
-        let transcript = engine.transcribe(AsrModel::SenseVoice, samples).await?;
+        let transcript = engine.transcribe(recognizer, samples).await?;
         assert!(transcript.load_ms > 0.0);
         assert!(transcript.tokens.is_sorted_by(|a, b| a.start <= b.start));
         assert!(transcript.tokens.iter().all(|t| t.end <= 1.0));
-        assert_eq!(engine.loaded(), [AsrModel::SenseVoice]);
+        assert_eq!(engine.loaded(), [recognizer]);
         assert_eq!(engine.evict().await?, 1);
         assert_eq!(engine.loaded(), []);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_recognize_with_a_cached_onnx_model() -> crate::Result<()> {
+        recognize_a_tone(AsrRuntime::Onnx).await
+    }
+
+    #[tokio::test]
+    async fn test_should_recognize_with_a_cached_mlx_model() -> crate::Result<()> {
+        recognize_a_tone(AsrRuntime::Mlx).await
     }
 }

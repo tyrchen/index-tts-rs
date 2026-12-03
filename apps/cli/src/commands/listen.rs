@@ -34,6 +34,10 @@ pub struct ListenArgs {
     /// yue and ja), `parakeet` (English default).
     #[arg(long, short = 'm')]
     model: Option<String>,
+    /// Recognizer runtime: `onnx` (sherpa-onnx on the CPU, default) or `mlx` (Apple GPU;
+    /// `sense-voice` only).
+    #[arg(long)]
+    runtime: Option<String>,
     /// Run in-process instead of using the warm daemon.
     #[arg(long)]
     no_daemon: bool,
@@ -60,6 +64,7 @@ pub async fn run(config: EngineConfig, args: ListenArgs, output: OutputMode) -> 
     let mut job = ListenJob::builder().audio(args.audio.clone()).build();
     job.lang.clone_from(&args.lang);
     job.model.clone_from(&args.model);
+    job.runtime.clone_from(&args.runtime);
     job.resolve_paths(&env::current_dir().context("cannot read current directory")?)?;
     let socket = args.socket.clone().unwrap_or_else(default_socket_path);
     let (result, backend) = execute(&config, &job, &socket, args.no_daemon).await?;
@@ -99,10 +104,11 @@ fn render(out: &mut dyn Write, outcome: &ListenOutcome<'_>) -> io::Result<()> {
     };
     writeln!(
         out,
-        "✔ heard {:.2} s of audio in {:.2} s ({}, {via}{})",
+        "✔ heard {:.2} s of audio in {:.2} s ({} on {}, {via}{})",
         result.duration_secs,
         result.listen_secs,
         result.recognizer.model,
+        result.recognizer.name,
         if result.model_downloaded {
             ", model downloaded"
         } else {
@@ -110,6 +116,20 @@ fn render(out: &mut dyn Write, outcome: &ListenOutcome<'_>) -> io::Result<()> {
         }
     )?;
     writeln!(out, "  {}", result.text)?;
+    let tags: Vec<String> = [
+        ("language", &result.language),
+        ("emotion", &result.emotion),
+        ("event", &result.event),
+    ]
+    .into_iter()
+    .filter_map(|(kind, tag)| {
+        tag.as_ref()
+            .map(|t| format!("{kind} {} ({:.0}%)", t.label, t.score * 100.0))
+    })
+    .collect();
+    if !tags.is_empty() {
+        writeln!(out, "  {}", tags.join(", "))?;
+    }
     let line: Vec<String> = result
         .tokens
         .iter()

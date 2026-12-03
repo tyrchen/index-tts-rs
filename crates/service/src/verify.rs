@@ -2,7 +2,7 @@
 //! `verify`), returning [`VerifyResult`].
 //!
 //! The recording is force-aligned to the script (the [`AlignJob`] path, on the MLX actor) and
-//! recognized verbatim (the [`ListenJob`] path, on the ONNX Runtime actor) at the same time.
+//! recognized verbatim (the [`ListenJob`] path, on the recognizer actor) at the same time.
 //! The script and the recognized units are then compared: each difference becomes a
 //! [`Finding`] (repeat, insertion, omission, substitution, number), timed and graded with the
 //! aligner's evidence. Running a job needs the `asr` feature; the types are always available.
@@ -52,6 +52,10 @@ pub struct VerifyJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[builder(setter(into))]
     pub model: Option<String>,
+    /// Recognizer runtime: `onnx` (default) or `mlx` (as in [`ListenJob::runtime`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(setter(into))]
+    pub runtime: Option<String>,
     /// Registered voice whose snapshot conditions the aligner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[builder(setter(into))]
@@ -104,7 +108,7 @@ impl VerifyJob {
     ///     .build();
     /// let prepared = job.prepare(&EngineConfig::default(), PathPolicy::LocalAbsolute)?;
     /// assert_eq!(prepared.align.text, "你好世界。");
-    /// assert_eq!(prepared.listen.model.as_str(), "paraformer");
+    /// assert_eq!(prepared.listen.recognizer.model.as_str(), "paraformer");
     /// # Ok::<(), index_tts_rs_service::ServiceError>(())
     /// ```
     pub fn prepare(
@@ -122,6 +126,7 @@ impl VerifyJob {
         let mut listen = ListenJob::builder().audio(self.audio.clone()).build();
         listen.lang.clone_from(&self.lang);
         listen.model.clone_from(&self.model);
+        listen.runtime.clone_from(&self.runtime);
         Ok(PreparedVerify {
             align: align.prepare(config, policy)?,
             listen: listen.prepare(config, policy)?,
@@ -428,7 +433,7 @@ mod tests {
         verify.lang = Some("en".to_owned());
         let prepared = verify.prepare(&EngineConfig::default(), PathPolicy::LocalAbsolute)?;
         assert_eq!(prepared.align.text, "Chapter 3 begins.");
-        assert_eq!(prepared.listen.model.as_str(), "parakeet");
+        assert_eq!(prepared.listen.recognizer.model.as_str(), "parakeet");
         assert!(!prepared.align.phones);
         Ok(())
     }

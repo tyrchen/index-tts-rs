@@ -2,16 +2,17 @@
 //! `listen`, MCP `listen`), returning [`ListenResult`]: the recognized text and one timed token
 //! per CJK character or Latin word.
 //!
-//! The recognizers (sherpa-onnx `SenseVoice`, `Paraformer`, `Parakeet`) are non-autoregressive
-//! and run without inverse text normalization, so stutters, repeats and numbers come back as
-//! spoken. Running a job needs the `asr` feature; the job and result types are always available.
+//! The recognizers (`SenseVoice`, `Paraformer`, `Parakeet` on sherpa-onnx; `SenseVoice` also on
+//! MLX) are non-autoregressive and run without inverse text normalization, so stutters, repeats
+//! and numbers come back as spoken. Running a job needs the `asr` feature; the job and result types
+//! are always available.
 
 use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
 
-use index_tts_rs_asr::{AsrModel, SpokenLanguage};
+use index_tts_rs_asr::{AsrModel, AsrRuntime, Recognizer, SpokenLanguage};
 use index_tts_rs_core::config::{EngineConfig, Language, validate_safe_file_path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,8 +23,6 @@ use crate::{
     request::{PathPolicy, resolve_input_path},
 };
 
-/// Recognizer name reported in [`RecognizerInfo::name`].
-pub const RECOGNIZER_NAME: &str = "sherpa-onnx";
 /// Major version of token post-processing and script comparison; changes whenever results for
 /// the same input change.
 pub const RECOGNIZER_VERSION: u32 = 1;
@@ -52,6 +51,11 @@ pub struct ListenJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[builder(setter(into))]
     pub model: Option<String>,
+    /// Runtime: `onnx` (sherpa-onnx on the CPU, default) or `mlx` (Apple GPU; `sense-voice`
+    /// only). MLX `sense-voice` also reports the language, emotion and audio event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(setter(into))]
+    pub runtime: Option<String>,
 }
 
 /// A validated [`ListenJob`].
@@ -62,8 +66,8 @@ pub struct PreparedListen {
     pub audio: PathBuf,
     /// Spoken language.
     pub language: SpokenLanguage,
-    /// Recognizer model.
-    pub model: AsrModel,
+    /// Recognizer model and runtime.
+    pub recognizer: Recognizer,
 }
 
 impl ListenJob {
@@ -81,9 +85,9 @@ impl ListenJob {
     ///
     /// # Errors
     ///
-    /// Returns `INVALID_ARGUMENT` for an unknown language or model, a language without a local
-    /// recognizer, a model that does not recognize the language, or a path that is relative or
-    /// forbidden by `policy`.
+    /// Returns `INVALID_ARGUMENT` for an unknown language, model or runtime, a language without a
+    /// local recognizer, a model that does not recognize the language or does not run on the
+    /// runtime, or a path that is relative or forbidden by `policy`.
     ///
     /// # Examples
     ///
@@ -93,7 +97,7 @@ impl ListenJob {
     ///
     /// let job = ListenJob::builder().audio("/tmp/line.wav").lang("en").build();
     /// let prepared = job.prepare(&EngineConfig::default(), PathPolicy::LocalAbsolute)?;
-    /// assert_eq!(prepared.model.as_str(), "parakeet");
+    /// assert_eq!(prepared.recognizer.model.as_str(), "parakeet");
     /// # Ok::<(), index_tts_rs_service::ServiceError>(())
     /// ```
     pub fn prepare(
@@ -108,10 +112,16 @@ impl ListenJob {
         };
         let language = spoken_language(language)?;
         let model = self.model.as_deref().map(AsrModel::from_str).transpose()?;
+        let runtime = self
+            .runtime
+            .as_deref()
+            .map(AsrRuntime::from_str)
+            .transpose()?
+            .unwrap_or_default();
         Ok(PreparedListen {
             audio: self.audio.clone(),
             language,
-            model: AsrModel::choose(model, language)?,
+            recognizer: Recognizer::new(AsrModel::choose(model, language)?, runtime)?,
         })
     }
 }
@@ -167,30 +177,46 @@ pub fn asr_unavailable() -> ServiceError {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct RecognizerInfo {
-    /// Runtime (`sherpa-onnx`).
+    /// Engine: `sherpa-onnx` or `mlx`.
     pub name: String,
     /// Major version of token post-processing and comparison.
     pub version: u32,
     /// Model: `sense-voice`, `paraformer`, or `parakeet`.
     pub model: String,
-    /// Hugging Face repository of the model.
+    /// Hugging Face repository of the model weights.
     pub repo: String,
     /// Pinned repository revision.
     pub revision: String,
 }
 
 impl RecognizerInfo {
-    /// Describes `model`.
+    /// Describes `recognizer`.
     #[must_use]
-    pub fn new(model: AsrModel) -> Self {
+    pub fn new(recognizer: Recognizer) -> Self {
+        let source = recognizer.primary();
         Self {
-            name: RECOGNIZER_NAME.to_owned(),
+            name: recognizer.runtime.engine_name().to_owned(),
             version: RECOGNIZER_VERSION,
-            model: model.as_str().to_owned(),
-            repo: model.repo().to_owned(),
-            revision: model.revision().to_owned(),
+            model: recognizer.model.as_str().to_owned(),
+            repo: source.repo.to_owned(),
+            revision: source.revision.to_owned(),
         }
     }
+}
+
+/// A tag the recognizer predicted for the whole recording, with its probability among the tags
+/// of its kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct RecognizedTag {
+    /// Label: a language (`zh`, `en`, `yue`, `ja`, `ko`, `nospeech`, …), an emotion
+    /// (`neutral`, `happy`, `sad`, `angry`, `fearful`, `disgusted`, `surprised`, `other`,
+    /// `unknown`) or an audio event (`speech`, `bgm`, `laughter`, `applause`, `cry`,
+    /// `sneeze`, `breath`, `cough`, `sing`, `speech_noise`, `unknown`).
+    pub label: String,
+    /// Probability in `[0, 1]`.
+    pub score: f32,
 }
 
 /// One recognized unit: a CJK character, or a Latin word / number. Times are approximate (the
@@ -233,6 +259,15 @@ pub struct ListenResult {
     pub text: String,
     /// Recognized units in order.
     pub tokens: Vec<HeardUnit>,
+    /// Spoken language the recognizer detected (MLX `sense-voice`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<RecognizedTag>,
+    /// Speech emotion (MLX `sense-voice`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emotion: Option<RecognizedTag>,
+    /// Dominant audio event (MLX `sense-voice`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<RecognizedTag>,
     /// Whether the model was downloaded for this request.
     #[serde(default, skip_serializing_if = "is_false")]
     pub model_downloaded: bool,
@@ -261,13 +296,13 @@ pub use run::run_listen;
 mod run {
     use std::{path::PathBuf, time::Instant};
 
-    use index_tts_rs_asr::{ASR_SAMPLE_RATE, AsrEngine, HeardToken, heard_text};
+    use index_tts_rs_asr::{ASR_SAMPLE_RATE, AsrEngine, HeardToken, Tag, heard_text};
     use index_tts_rs_core::dsp::{audio::decode_audio_file, resample_sinc_hann};
     use tokio::task::spawn_blocking;
 
     use super::{
         HeardUnit, ListenResult, ListenTimings, MAX_LISTEN_SECS, MIN_LISTEN_SECS, PreparedListen,
-        RecognizerInfo,
+        RecognizedTag, RecognizerInfo,
     };
     use crate::error::{ErrorCode, ServiceError};
 
@@ -314,7 +349,7 @@ mod run {
             .with_hint("split the recording into pieces of at most 120 s"));
         }
         let audio_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let transcript = asr.transcribe(prepared.model, samples).await?;
+        let transcript = asr.transcribe(prepared.recognizer, samples).await?;
         let tokens = transcript
             .tokens
             .iter()
@@ -326,9 +361,12 @@ mod run {
             .collect();
         let elapsed = started.elapsed().as_secs_f64();
         let result = ListenResult {
-            recognizer: RecognizerInfo::new(prepared.model),
+            recognizer: RecognizerInfo::new(prepared.recognizer),
             text: heard_text(&transcript.tokens),
             tokens,
+            language: transcript.language.map(tag),
+            emotion: transcript.emotion.map(tag),
+            event: transcript.event.map(tag),
             model_downloaded: transcript.downloaded,
             duration_secs,
             listen_secs: elapsed,
@@ -340,6 +378,13 @@ mod run {
             },
         };
         Ok((result, transcript.tokens))
+    }
+
+    fn tag(tag: Tag) -> RecognizedTag {
+        RecognizedTag {
+            label: tag.label,
+            score: tag.score,
+        }
     }
 
     /// Decodes `path` to mono 16 kHz on a blocking thread.
@@ -363,26 +408,58 @@ mod tests {
     use crate::{ErrorCode, PathPolicy};
 
     fn prepare(lang: Option<&str>, model: Option<&str>) -> Result<String, ErrorCode> {
+        prepare_on(lang, model, None)
+    }
+
+    fn prepare_on(
+        lang: Option<&str>,
+        model: Option<&str>,
+        runtime: Option<&str>,
+    ) -> Result<String, ErrorCode> {
         let mut job = ListenJob::builder().audio("/tmp/line.wav").build();
         job.lang = lang.map(str::to_owned);
         job.model = model.map(str::to_owned);
+        job.runtime = runtime.map(str::to_owned);
         job.prepare(&EngineConfig::default(), PathPolicy::LocalAbsolute)
-            .map(|p| p.model.as_str().to_owned())
+            .map(|p| p.recognizer.to_string())
             .map_err(|e| e.code)
     }
 
     #[test]
+    fn test_should_choose_a_runtime() {
+        assert_eq!(
+            prepare_on(Some("zh"), Some("sense-voice"), Some("mlx")).as_deref(),
+            Ok("sense-voice (mlx)")
+        );
+        assert_eq!(
+            prepare_on(Some("zh"), Some("sense-voice"), None).as_deref(),
+            Ok("sense-voice (onnx)")
+        );
+        assert_eq!(
+            prepare_on(Some("en"), None, Some("mlx")),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            prepare_on(None, Some("sense-voice"), Some("cuda")),
+            Err(ErrorCode::InvalidArgument)
+        );
+    }
+
+    #[test]
     fn test_should_choose_a_recognizer_per_language() {
-        assert_eq!(prepare(None, None).as_deref(), Ok("paraformer"));
-        assert_eq!(prepare(Some("yue"), None).as_deref(), Ok("sense-voice"));
-        assert_eq!(prepare(Some("en"), None).as_deref(), Ok("parakeet"));
+        assert_eq!(prepare(None, None).as_deref(), Ok("paraformer (onnx)"));
+        assert_eq!(
+            prepare(Some("yue"), None).as_deref(),
+            Ok("sense-voice (onnx)")
+        );
+        assert_eq!(prepare(Some("en"), None).as_deref(), Ok("parakeet (onnx)"));
         assert_eq!(
             prepare(Some("zh"), Some("sense-voice")).as_deref(),
-            Ok("sense-voice")
+            Ok("sense-voice (onnx)")
         );
         assert_eq!(
             prepare(Some("ja"), Some("sense-voice")).as_deref(),
-            Ok("sense-voice")
+            Ok("sense-voice (onnx)")
         );
     }
 
