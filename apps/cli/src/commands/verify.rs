@@ -47,7 +47,7 @@ pub struct VerifyArgs {
     #[arg(long, short = 'm')]
     model: Option<String>,
     /// Recognizer runtime: `onnx` (sherpa-onnx on the CPU, default) or `mlx` (Apple GPU;
-    /// `sense-voice` only).
+    /// `sense-voice` and `paraformer`).
     #[arg(long)]
     runtime: Option<String>,
     /// Condition the aligner on a registered voice instead of the recording itself.

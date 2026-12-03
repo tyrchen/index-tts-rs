@@ -195,6 +195,19 @@ asr-eval-mlx:
 asr-bench:
 	@cargo run --release --locked -q -p index-tts-rs-asr --example asr_bench -- $(ASR_BENCH_ARGS)
 
+# `itts scan` on a long recording (clade:RFC-51 P1): scan it, recognize the same segments with
+# ONNX Paraformer one by one, and compare both with the reference (CER per chapter), then time
+# three scans. SCAN_EVAL_DIR holds podcast-60min.wav and reference.jsonl (sources in SOURCES.md).
+SCAN_EVAL_DIR ?= target/scan-eval/
+SCAN_EVAL_UV = uv run -q --python 3.12 --no-project --with rapidfuzz python -I tools/scan_eval.py
+ITTS_BIN ?= itts
+
+scan-eval:
+	@$(ITTS_BIN) scan "$(SCAN_EVAL_DIR)podcast-60min.wav" --lang zh --out "$(SCAN_EVAL_DIR)scan.jsonl"
+	@cargo run --release --locked -q -p index-tts-rs-asr --example asr_bench -- --runtime onnx --model paraformer --segments "$(SCAN_EVAL_DIR)scan.jsonl" > "$(SCAN_EVAL_DIR)onnx-segments.jsonl"
+	@$(SCAN_EVAL_UV) cer "$(SCAN_EVAL_DIR)scan.jsonl" "$(SCAN_EVAL_DIR)onnx-segments.jsonl" "$(SCAN_EVAL_DIR)reference.jsonl" | tee "$(SCAN_EVAL_DIR)cer.json"
+	@$(SCAN_EVAL_UV) time "$(SCAN_EVAL_DIR)podcast-60min.wav" --runs 3 --bin "$(ITTS_BIN)" | tee "$(SCAN_EVAL_DIR)time.json"
+
 check-agent-sync:
 	@cmp -s CLAUDE.md AGENTS.md || { \
 		echo "AGENTS.md must stay in sync with CLAUDE.md"; \
@@ -262,4 +275,4 @@ release: release-check
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build install install-skill serve test test-nextest lint fmt audit bench generate-fixtures update-cmudict align-eval asr-eval asr-eval-mlx asr-bench check-agent-sync doc smoke verify-models check-release-tag package release-check release-artifacts publish release update-submodule
+.PHONY: build install install-skill serve test test-nextest lint fmt audit bench generate-fixtures update-cmudict align-eval asr-eval asr-eval-mlx asr-bench scan-eval check-agent-sync doc smoke verify-models check-release-tag package release-check release-artifacts publish release update-submodule

@@ -8,6 +8,9 @@
 //!   timings in the `synth` shape, attention quality, optional phones).
 //! - [`ListenJob`] / `run_listen`: verbatim local speech recognition of a recording
 //!   ([`ListenResult`]: text and one timed unit per CJK character or Latin word).
+//! - [`ScanJob`] / `run_scan`: transcription of a long recording on the Apple GPU — speech segments
+//!   with timed characters and words, language, emotion and audio event, streamed as [`ScanEvent`]s
+//!   (the `itts scan` JSON Lines format).
 //! - [`VerifyJob`] / `run_verify`: align and recognize a recording at once and compare it with its
 //!   script ([`VerifyResult`]: findings — repeats, insertions, omissions, substitutions, numbers
 //!   read as other values — with times and severities). Running listen / verify jobs needs the
@@ -29,6 +32,7 @@ mod events;
 mod listen;
 mod request;
 mod run;
+mod scan;
 mod transcript;
 mod verify;
 
@@ -51,6 +55,13 @@ pub use request::{
     PreparedJob, SpeechJob, resolve_input_path,
 };
 pub use run::{JobAccumulator, JobChunk, JobRun, run_job};
+#[cfg(feature = "asr")]
+pub use scan::run_scan;
+pub use scan::{
+    DetectorInfo, MAX_SCAN_SECS, MAX_SEGMENT_SECS, MIN_SEGMENT_SECS, PreparedScan,
+    SCAN_FORMAT_VERSION, ScanEvent, ScanHeader, ScanJob, ScanSegment, ScanSummary, ScanTimings,
+    ScanUnit, UnitKind,
+};
 pub use transcript::{Alignment, SentenceTiming, Transcript, sentences};
 #[cfg(feature = "asr")]
 pub use verify::run_verify;

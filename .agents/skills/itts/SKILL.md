@@ -9,7 +9,8 @@ description: >-
   (`[[speed=...]]`), pauses (`[[pause=...]]`), manage the warm `itts daemon`,
   annotate reading scripts with DeepSeek (`itts annotate`), or get per-character
   timings and phones for an existing recording from any TTS or speaker
-  (`itts align`), transcribe a recording verbatim (`itts listen`), or check that
+  (`itts align`), transcribe a recording verbatim (`itts listen`), transcribe a long recording
+  into timed, tagged segments (`itts scan`), or check that
   a recording says its script — stutters, omissions, misreads, numbers
   (`itts verify`).
 ---
@@ -116,13 +117,21 @@ Useful flags: `--speed 0.9` (larger is faster), `--emo "calm:0.6"`, `--lang en`,
 
 ### Hearing and checking a recording
 
-`itts listen line.wav --lang zh --output json` transcribes verbatim with a local non-autoregressive recognizer (Paraformer for `zh`/`zh/en`, SenseVoice for `yue`/`ja`, Parakeet for `en`; `--model` overrides; each model downloads once on first use). Unlike Whisper it keeps stutters and repeats and returns numbers as spoken; `tokens` are one per character or word with approximate `start`/`end`. `--model sense-voice --runtime mlx` runs SenseVoice on the Apple GPU (about 10× faster, same findings) and adds `language`, `emotion` and `event` (`{label, score}`; events include `speech`, `bgm`, `laughter`, `applause`) for the recording; `verify` accepts `--runtime` too but defaults to ONNX.
+`itts listen line.wav --lang zh --output json` transcribes verbatim with a local non-autoregressive recognizer (Paraformer for `zh`/`zh/en`, SenseVoice for `yue`/`ja`, Parakeet for `en`; `--model` overrides; each model downloads once on first use). Unlike Whisper it keeps stutters and repeats and returns numbers as spoken; `tokens` are one per character or word with approximate `start`/`end`. `--runtime mlx` runs SenseVoice or Paraformer on the Apple GPU (about 10× faster, same findings); MLX SenseVoice also adds `language`, `emotion` and `event` (`{label, score}`; events include `speech`, `bgm`, `laughter`, `applause`) for the recording; `verify` accepts `--runtime` too but defaults to ONNX.
 
 `itts verify line.mp3 --lang zh --stdin --output json < say.txt` aligns and recognizes at once and returns `verdict` (`clean`/`info`/`warning`/`error`), `findings` (`kind`: `repeat`, `insertion`, `omission`, `substitution`, `number`; `severity`; `expected`, `heard`; `chars` into the script; `start`/`end` seconds), the recognizer output under `heard`, and the full alignment under `align`.
 
 - Treat `error` (a stutter/re-read, or a number read as another value) as "re-record"; `warning` (two or more units differ, or one the aligner also doubts) as "listen and probably re-record"; `info` (one character/word, usually the recognizer mishearing a rare word or product name) as "glance at it".
 - Homophones written differently by the recognizer and numbers read in another form with the same value (`2026年` as 两千零二十六年) are not findings. Same-character misreadings (行业 as xíng yè) are not detected.
 - The command exits 0 whatever the verdict; failures use the usual codes (`INVALID_ARGUMENT` for a language without a recognizer, `MODEL_UNAVAILABLE` when a model cannot be downloaded).
+
+## Scanning a long recording
+
+`itts scan podcast.mp3 --lang zh --out podcast.scan.jsonl` transcribes a long recording (up to 4 h) on the Apple GPU in about 25 s per hour of audio on a free GPU and writes JSON Lines: a `scan` header (audio, duration, the pinned models), one `segment` per speech segment of at most 25 s in time order, then `done` (counts and timings). Use it to find what was said where in an interview, podcast or lecture, to pick clips, and to place cues on words; use `listen` for a single line.
+
+- Each `segment`: `id`, `start`, `end` (seconds in the recording), `text`, `units` (`{text, kind: "char"|"word", start, end}`, one per CJK character or Latin word, start error about 20 ms), and `language` / `emotion` / `event` as `{label, score}` (events such as `laughter`, `applause`, `bgm`; an empty `text` is usually one of those).
+- Paraformer recognizes `zh` / `zh/en` (default), SenseVoice everything else (`--model sense-voice`); `--max-segment-secs 5..25` caps segments; `--output jsonl` streams to stdout, `--output json` prints one document. Models download once (about 870 MiB).
+- To cut cleanly, snap to a segment boundary or to the gap between two units (`units[i].end` … `units[i+1].start`); to place a cue on a word, find it in a segment's `units` (consecutive `char` units for Chinese words) and use its first unit's `start`. `itts schema scan-event` prints the line schema; ignore unknown fields.
 
 ## 5. Directing Emotion, Tone Temperature, Speed & Pauses
 

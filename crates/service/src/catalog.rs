@@ -13,6 +13,7 @@ use crate::{
     events::JobEvent,
     listen::{ListenJob, ListenResult},
     request::{MAX_SILENCE_MS, MAX_SPEED, MIN_SPEED, SpeechJob},
+    scan::{ScanEvent, ScanJob},
     verify::{VerifyJob, VerifyResult},
 };
 
@@ -166,6 +167,10 @@ pub enum SchemaKind {
     VerifyJob,
     /// The [`VerifyResult`] response.
     VerifyResult,
+    /// The [`ScanJob`] request.
+    ScanJob,
+    /// One line of a scan stream ([`ScanEvent`]).
+    ScanEvent,
 }
 
 /// Returns the JSON Schema for `kind`.
@@ -189,6 +194,8 @@ pub fn json_schema(kind: SchemaKind) -> Value {
         SchemaKind::ListenResult => schema_for!(ListenResult),
         SchemaKind::VerifyJob => schema_for!(VerifyJob),
         SchemaKind::VerifyResult => schema_for!(VerifyResult),
+        SchemaKind::ScanJob => schema_for!(ScanJob),
+        SchemaKind::ScanEvent => schema_for!(ScanEvent),
     };
     to_value(schema).unwrap_or(Value::Null)
 }

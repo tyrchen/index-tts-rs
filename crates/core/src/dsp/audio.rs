@@ -29,6 +29,34 @@ pub const MAX_DECODED_AUDIO_SAMPLES: usize = 60 * 96_000;
 /// Maximum input audio file size in bytes (50 MiB).
 pub const MAX_AUDIO_FILE_BYTES: usize = 50 * 1024 * 1024;
 
+/// Size limits a decode enforces against oversized or decompression-bomb inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodeLimits {
+    /// Largest accepted input in bytes.
+    pub max_file_bytes: u64,
+    /// Largest decoded length in samples (per channel).
+    pub max_samples: usize,
+}
+
+impl DecodeLimits {
+    /// Reference clips and short recordings: [`MAX_AUDIO_FILE_BYTES`] and
+    /// [`MAX_DECODED_AUDIO_SAMPLES`].
+    pub const CLIP: Self = Self {
+        max_file_bytes: MAX_AUDIO_FILE_BYTES as u64,
+        max_samples: MAX_DECODED_AUDIO_SAMPLES,
+    };
+
+    /// Long recordings of up to `seconds` at 48 kHz, from files of up to 4 GiB.
+    #[must_use]
+    pub const fn long_form(seconds: usize) -> Self {
+        Self {
+            max_file_bytes: 4 << 30,
+            max_samples: seconds * 48_000,
+        }
+    }
+}
+
 /// Decoded mono `f32` waveform with its native sample rate.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -73,7 +101,15 @@ pub fn decode_audio_bytes(bytes: &[u8], extension_hint: Option<&str>) -> Result<
 
     let cursor = Cursor::new(bytes.to_vec());
     let mss = MediaSourceStream::new(Box::new(cursor), MediaSourceStreamOptions::default());
+    decode_stream(mss, extension_hint, MAX_DECODED_AUDIO_SAMPLES)
+}
 
+/// Decodes a media stream into mono `f32` samples, at most `max_samples` long.
+fn decode_stream(
+    mss: MediaSourceStream<'static>,
+    extension_hint: Option<&str>,
+    max_samples: usize,
+) -> Result<DecodedAudio> {
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint {
         hint.with_extension(ext);
@@ -123,7 +159,8 @@ pub fn decode_audio_bytes(bytes: &[u8], extension_hint: Option<&str>) -> Result<
             message: format!("failed to initialize audio codec decoder: {err}"),
         })?;
 
-    let mono_samples = decode_track_packets(format.as_mut(), decoder.as_mut(), track_id)?;
+    let mono_samples =
+        decode_track_packets(format.as_mut(), decoder.as_mut(), track_id, max_samples)?;
     if mono_samples.is_empty() {
         return Err(IndexTtsError::AudioDecode {
             message: "decoded audio contains 0 samples".to_owned(),
@@ -140,6 +177,7 @@ fn decode_track_packets(
     format: &mut dyn FormatReader,
     decoder: &mut dyn AudioDecoder,
     track_id: u32,
+    max_samples: usize,
 ) -> Result<Vec<f32>> {
     let mut mono_samples = Vec::new();
     let mut interleaved_buf = Vec::new();
@@ -182,12 +220,10 @@ fn decode_track_packets(
         }
 
         let new_len = mono_samples.len().saturating_add(frames);
-        if new_len > MAX_DECODED_AUDIO_SAMPLES {
+        if new_len > max_samples {
             return Err(IndexTtsError::Validation {
                 field: "audio_duration",
-                reason: format!(
-                    "decoded sample count exceeds hard cap of {MAX_DECODED_AUDIO_SAMPLES} samples"
-                ),
+                reason: format!("decoded sample count exceeds hard cap of {max_samples} samples"),
             });
         }
 
@@ -236,6 +272,57 @@ pub fn decode_audio_file(path: impl AsRef<Path>) -> Result<DecodedAudio> {
     let bytes = fs::read(path_ref).map_err(|err| IndexTtsError::io(path_ref, err))?;
     let ext = path_ref.extension().and_then(|e| e.to_str());
     decode_audio_bytes(&bytes, ext)
+}
+
+/// Decodes an audio file from disk under `limits`, streaming it from the file rather than
+/// reading it into memory first.
+///
+/// # Errors
+///
+/// Returns [`IndexTtsError::Validation`] if the path is unsafe or the file or its decoded length
+/// exceeds `limits`, [`IndexTtsError::Io`] when the file cannot be opened, or
+/// [`IndexTtsError::AudioDecode`] if decoding fails.
+///
+/// # Examples
+///
+/// ```
+/// use index_tts_rs_core::dsp::audio::{DecodeLimits, decode_audio_file_with, write_wav_i16_file};
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// let wav_path = dir.path().join("tone.wav");
+/// write_wav_i16_file(&wav_path, &[0, 8192, -8192, 0], 22050)?;
+/// let decoded = decode_audio_file_with(&wav_path, DecodeLimits::long_form(3600))?;
+/// assert_eq!(decoded.samples.len(), 4);
+/// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
+/// ```
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a synchronous streaming decoder; callers run it on a blocking thread"
+)]
+pub fn decode_audio_file_with(
+    path: impl AsRef<Path>,
+    limits: DecodeLimits,
+) -> Result<DecodedAudio> {
+    let path_ref = path.as_ref();
+    validate_safe_file_path(path_ref, "audio_path")?;
+    let file = fs::File::open(path_ref).map_err(|err| IndexTtsError::io(path_ref, err))?;
+    let bytes = file
+        .metadata()
+        .map_err(|err| IndexTtsError::io(path_ref, err))?
+        .len();
+    if bytes == 0 || bytes > limits.max_file_bytes {
+        return Err(IndexTtsError::validation(
+            "audio_bytes",
+            format!(
+                "audio byte length {bytes} must be in 1..={}",
+                limits.max_file_bytes
+            ),
+        ));
+    }
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let ext = path_ref.extension().and_then(|e| e.to_str());
+    decode_stream(mss, ext, limits.max_samples)
 }
 
 /// Truncates a reference audio waveform to at most `max_seconds * sample_rate` samples.

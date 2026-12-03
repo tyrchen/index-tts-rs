@@ -29,7 +29,7 @@ mod tokens;
 pub use engine::{ASR_THREADS, AsrEngine, Transcript};
 pub use error::{AsrError, Result};
 #[cfg(feature = "recognizer")]
-pub use mlx::Tag;
+pub use mlx::{Tag, VadOptions};
 pub use models::{
     AsrModel, AsrRuntime, ModelFile, ModelFiles, ModelSource, Recognizer, SpokenLanguage,
 };
