@@ -42,7 +42,7 @@ make install-skill
 cargo build --release --workspace --locked
 ```
 
-`make install` 会同时安装 CLI 和技能。技能安装会替换 `~/.agents/skills`、`~/.claude/skills`、`~/.gemini/config/skills` 下已有的 `itts` 目录；如果维护了自己的技能版本，仅使用 `cargo install` 即可。
+`make install` 会同时安装 CLI 和技能。技能安装会替换 `~/.agents/skills`、`~/.claude/skills`、`~/.gemini/config/skills` 下已有的 `itts` 目录；如果维护了自己的技能版本，仅使用 `cargo install` 即可。PATH 中有 `clade` CLI 时，技能步骤改为把技能登记为 `itts@<version>`（`clade skill publish`，读取 `.agents/instructions.yaml`），由 Clade 写入 `~/.claude/skills` 与 `~/.agents/skills`。
 
 仓库默认入口为[英文 README](README.md)，本文件提供对应中文说明。源码发布包及发布流程见[发布指南](docs/usage/releasing.md)。
 
