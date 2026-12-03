@@ -213,6 +213,32 @@ const SENSE_VOICE_MLX_SOURCES: &[ModelSource] = &[
     },
 ];
 
+const PARAFORMER_GGUF_FILES: &[ModelFile] = &[ModelFile {
+    name: "paraformer-f16.gguf",
+    size: 435_113_344,
+    blake3: "5695f14cc67e4ddacc32d52ebb316d112b66a79290b6acdaad7b8b5a448bb805",
+}];
+
+const PARAFORMER_MLX_SOURCES: &[ModelSource] = &[ModelSource {
+    repo: "FunAudioLLM/Paraformer-GGUF",
+    revision: "1a5063b305a2b4e418ccffaf7be2c02a3cac6c89",
+    files: PARAFORMER_GGUF_FILES,
+}];
+
+/// File of the FSMN voice activity detector (MLX runtime).
+pub const VAD_FILE: &str = "fsmn-vad.gguf";
+
+/// The pinned FSMN-VAD build `itts scan` splits recordings with.
+pub const VAD_SOURCES: &[ModelSource] = &[ModelSource {
+    repo: "FunAudioLLM/fsmn-vad-GGUF",
+    revision: "6840bae4c5c92ee8c04faaf4db23dd0105098d7f",
+    files: &[ModelFile {
+        name: VAD_FILE,
+        size: 1_720_512,
+        blake3: "c8d914ff8c28b36290b90290e6f97426cfea5b0733c8c253136721191411bb16",
+    }],
+}];
+
 impl AsrModel {
     /// Every model, in documentation order.
     pub const ALL: [Self; 3] = [Self::SenseVoice, Self::Paraformer, Self::Parakeet];
@@ -232,7 +258,7 @@ impl AsrModel {
     pub const fn runs_on(self, runtime: AsrRuntime) -> bool {
         match runtime {
             AsrRuntime::Onnx => true,
-            AsrRuntime::Mlx => matches!(self, Self::SenseVoice),
+            AsrRuntime::Mlx => matches!(self, Self::SenseVoice | Self::Paraformer),
         }
     }
 
@@ -320,7 +346,8 @@ impl Recognizer {
             (AsrRuntime::Onnx, AsrModel::Paraformer) => PARAFORMER_ONNX_SOURCES,
             (AsrRuntime::Onnx, AsrModel::Parakeet) => PARAKEET_ONNX_SOURCES,
             (AsrRuntime::Mlx, AsrModel::SenseVoice) => SENSE_VOICE_MLX_SOURCES,
-            (AsrRuntime::Mlx, AsrModel::Paraformer | AsrModel::Parakeet) => &[],
+            (AsrRuntime::Mlx, AsrModel::Paraformer) => PARAFORMER_MLX_SOURCES,
+            (AsrRuntime::Mlx, AsrModel::Parakeet) => &[],
         }
     }
 
@@ -477,9 +504,18 @@ pub fn is_complete(dir: &Path, source: &ModelSource) -> bool {
 ///
 /// Returns [`AsrError::ModelUnavailable`] when some source is missing from every Hub cache root.
 pub fn resolve(recognizer: Recognizer) -> Result<ModelFiles> {
+    let dirs = resolve_sources(recognizer.model.as_str(), recognizer.sources())?;
+    Ok(ModelFiles { recognizer, dirs })
+}
+
+/// Snapshot directories of `sources`, each complete in some Hub cache root.
+///
+/// # Errors
+///
+/// Returns [`AsrError::ModelUnavailable`] (naming `name`) when a source is not cached.
+pub fn resolve_sources(name: &'static str, sources: &[ModelSource]) -> Result<Vec<PathBuf>> {
     let roots = hub_roots();
-    let dirs = recognizer
-        .sources()
+    sources
         .iter()
         .map(|source| {
             roots
@@ -489,12 +525,26 @@ pub fn resolve(recognizer: Recognizer) -> Result<ModelFiles> {
         })
         .collect::<Option<Vec<_>>>()
         .filter(|dirs| !dirs.is_empty())
-        .ok_or_else(|| AsrError::model(recognizer.model.as_str(), "not downloaded"))?;
-    Ok(ModelFiles { recognizer, dirs })
+        .ok_or_else(|| AsrError::model(name, "not downloaded"))
+}
+
+/// Name the voice activity detector is reported under.
+pub const VAD_NAME: &str = "fsmn-vad";
+
+/// The cached voice activity detector weights.
+///
+/// # Errors
+///
+/// Returns [`AsrError::ModelUnavailable`] when they are not downloaded.
+pub fn resolve_vad() -> Result<PathBuf> {
+    resolve_sources(VAD_NAME, VAD_SOURCES)?
+        .first()
+        .map(|dir| dir.join(VAD_FILE))
+        .ok_or_else(|| AsrError::model(VAD_NAME, "not downloaded"))
 }
 
 #[cfg(feature = "recognizer")]
-pub use download::ensure;
+pub use download::{ensure, ensure_vad};
 
 #[cfg(feature = "recognizer")]
 mod download {
@@ -505,7 +555,9 @@ mod download {
     use tokio::{fs::File, io::AsyncReadExt};
     use tracing::info;
 
-    use super::{ModelFile, ModelFiles, Recognizer, resolve};
+    use super::{
+        ModelFile, ModelFiles, ModelSource, Recognizer, VAD_NAME, VAD_SOURCES, resolve, resolve_vad,
+    };
     use crate::error::{AsrError, Result};
 
     /// Bytes hashed per read when checking a download.
@@ -522,16 +574,35 @@ mod download {
         if let Ok(files) = resolve(recognizer) {
             return Ok((files, false));
         }
-        let name = recognizer.model.as_str();
-        let client = HFClient::new()
-            .map_err(|err| AsrError::model(name, format!("Hugging Face client: {err}")))?;
         info!(
-            model = name,
+            model = recognizer.model.as_str(),
             runtime = recognizer.runtime.as_str(),
             bytes = recognizer.total_bytes(),
             "Downloading speech recognition model"
         );
-        for source in recognizer.sources() {
+        download(recognizer.model.as_str(), recognizer.sources()).await?;
+        Ok((resolve(recognizer)?, true))
+    }
+
+    /// The voice activity detector weights, downloaded first when missing; and whether they
+    /// were downloaded now.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AsrError::ModelUnavailable`] when the download fails or does not verify.
+    pub async fn ensure_vad() -> Result<(std::path::PathBuf, bool)> {
+        if let Ok(path) = resolve_vad() {
+            return Ok((path, false));
+        }
+        info!(model = VAD_NAME, "Downloading voice activity detector");
+        download(VAD_NAME, VAD_SOURCES).await?;
+        Ok((resolve_vad()?, true))
+    }
+
+    async fn download(name: &'static str, sources: &[ModelSource]) -> Result<()> {
+        let client = HFClient::new()
+            .map_err(|err| AsrError::model(name, format!("Hugging Face client: {err}")))?;
+        for source in sources {
             let (owner, repo) = split_id(source.repo);
             let hub = client.model(owner, repo);
             for file in source.files {
@@ -550,7 +621,7 @@ mod download {
                 verify(name, *file, &path).await?;
             }
         }
-        Ok((resolve(recognizer)?, true))
+        Ok(())
     }
 
     async fn verify(model: &'static str, file: ModelFile, path: &Path) -> Result<()> {
@@ -642,6 +713,10 @@ mod tests {
     fn test_should_list_mlx_sources_only_for_ported_models() {
         let mlx = Recognizer::new(AsrModel::SenseVoice, AsrRuntime::Mlx);
         assert!(mlx.is_ok_and(|r| r.sources().len() == 2 && r.total_bytes() > 400_000_000));
+        assert!(
+            Recognizer::new(AsrModel::Paraformer, AsrRuntime::Mlx)
+                .is_ok_and(|r| r.sources().len() == 1)
+        );
         assert!(Recognizer::new(AsrModel::Parakeet, AsrRuntime::Mlx).is_err());
         assert_eq!("mlx".parse::<AsrRuntime>().ok(), Some(AsrRuntime::Mlx));
         assert!("cuda".parse::<AsrRuntime>().is_err());

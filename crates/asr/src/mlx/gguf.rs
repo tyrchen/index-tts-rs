@@ -211,6 +211,31 @@ impl Gguf {
         .ok_or_else(|| AsrError::model("gguf", format!("metadata `{key}` is missing")))
     }
 
+    /// A model dimension (an unsigned integer that fits `i32`, as MLX shapes take).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AsrError::ModelUnavailable`] when the key is missing or out of range.
+    pub fn dim(&self, key: &str) -> Result<i32> {
+        i32::try_from(self.usize(key)?)
+            .map_err(|_| AsrError::model("gguf", format!("metadata `{key}` is too large")))
+    }
+
+    /// A floating-point metadata value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AsrError::ModelUnavailable`] when the key is missing or not a number.
+    pub fn float(&self, key: &str) -> Result<f64> {
+        match self.metadata.get(key) {
+            Some(Value::Float(v)) => Some(*v),
+            #[allow(clippy::cast_precision_loss, reason = "metadata integers are small")]
+            Some(Value::Int(v)) => Some(*v as f64),
+            _ => None,
+        }
+        .ok_or_else(|| AsrError::model("gguf", format!("metadata `{key}` is missing")))
+    }
+
     /// A string-array metadata value (a vocabulary).
     ///
     /// # Errors

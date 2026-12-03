@@ -179,7 +179,7 @@ itts listen clip.wav --model sense-voice --runtime mlx --output json   # GPU, pl
   recognizer (`INVALID_ARGUMENT`). Each model downloads once from Hugging Face on first use
   (232 / 228 / 631 MiB, pinned revisions, BLAKE3-checked); `itts doctor` shows which are cached.
 - Runtimes: `onnx` (default; sherpa-onnx int8 exports on 4 CPU threads) and `mlx` (`--runtime
-  mlx`, `"runtime": "mlx"`; `sense-voice` only, from the official FunASR GGUF f16 weights, 449 MiB,
+  mlx`, `"runtime": "mlx"`; `sense-voice` and `paraformer`, from the official FunASR GGUF f16 weights, 449 / 415 MiB,
   Apple GPU in the recognizer's own stream). MLX `sense-voice` recognizes 10 s in about 25–30 ms
   instead of about 290 ms, agrees with the ONNX tokens 98.9% (the gap is the ONNX int8
   quantization; 99.5% against the unquantized export) with the same findings, and also reports
@@ -205,6 +205,54 @@ itts listen clip.wav --model sense-voice --runtime mlx --output json   # GPU, pl
 - `itts schema listen-job` / `listen-result` / `verify-job` / `verify-result` print the JSON
   Schemas; MCP exposes `listen` and `verify`. Builds without the `asr` Cargo feature have
   neither command and answer daemon requests with `MODEL_UNAVAILABLE`.
+
+## 3c. Transcribing a long recording (`itts scan`)
+
+`itts scan` transcribes a long recording (a podcast, an interview, a lecture; up to 4 hours) on
+the Apple GPU and writes JSON Lines: speech segments of at most 25 s with one timed unit per
+character or word, and each segment's language, emotion and audio event. It runs in-process
+(the daemon is not involved) and loads only FSMN-VAD, MLX Paraformer and MLX SenseVoice.
+
+```bash
+itts scan podcast.mp3 --lang zh --out podcast.scan.jsonl   # JSONL to a file, summary on stdout
+itts scan podcast.mp3 --output jsonl | jq -c 'select(.type == "segment")'
+itts scan talk.m4a --lang en                               # SenseVoice for non-Mandarin
+```
+
+```jsonc
+{"type":"scan","version":1,"audio":"/abs/podcast.mp3","durationSecs":3713.306,"lang":"zh",
+ "recognizer":{"name":"mlx","version":1,"model":"paraformer","repo":"FunAudioLLM/Paraformer-GGUF","revision":"1a5063b3…"},
+ "tagger":{"name":"mlx","version":1,"model":"sense-voice",…},
+ "detector":{"model":"fsmn-vad","repo":"FunAudioLLM/fsmn-vad-GGUF","revision":"6840bae4…","maxSegmentSecs":25.0}}
+{"type":"segment","id":0,"start":0.43,"end":17.59,"text":"呐喊自序这是李菁为…",
+ "units":[{"text":"呐","kind":"char","start":0.85,"end":1.09},{"text":"library","kind":"word","start":3.2,"end":3.5},…],
+ "language":{"label":"zh","score":0.99},"emotion":{"label":"neutral","score":0.99},"event":{"label":"speech","score":0.99}}
+{"type":"done","segments":384,"units":12833,"speechSecs":3401.6,"durationSecs":3713.3,"scanSecs":25.3,
+ "timings":{"audioMs":100,"detectMs":1270,"loadMs":266,"recognizeMs":23205,"totalMs":25335}}
+```
+
+- Lines: one `scan` header, one `segment` per speech segment in time order (ids from 0), then
+  `done`. Times are seconds from the start of the recording, to the millisecond. `units[].kind`
+  is `char` (a CJK character) or `word` (a Latin word or number); a unit's `end` is the next
+  unit's start, at most 0.5 s later. `text` can be empty (laughter, music): check `event`.
+- Models: `paraformer` for `zh` / `zh/en` (default), `sense-voice` otherwise or with
+  `--model sense-voice`; SenseVoice always supplies the tags. Paraformer's units are timed by
+  forced alignment on SenseVoice's CTC output (median error 20 ms). All three models download
+  once on first use (415 + 449 + 1.6 MiB, pinned, BLAKE3-checked).
+- Segments come from FSMN-VAD with FunASR's end-point rules (800 ms of silence ends a
+  segment, 200 ms kept before and 100 ms after the speech); longer speech is cut at its
+  quietest moment so no segment exceeds `--max-segment-secs` (5–25, default 25).
+- Output modes: `--output jsonl` streams lines; `--output json` prints one
+  `{status, scan, segments, summary}` document; text mode prints one readable line per segment;
+  `--out FILE` writes the JSONL to the file and prints only the summary.
+- Speed and accuracy (1 h 2 min of Mandarin read speech, Apple M5 Pro): about 25 s on a free
+  GPU, longer while other jobs use it; CER 4.97%, the same as ONNX Paraformer on the same
+  segments (122 s on the CPU). `make scan-eval` reproduces it.
+- The stream is the transcript format Motif clips read; see
+  [the design](../../specs/itts-scan-design.md#3-输出格式motif-契约version-1) for snapping cuts to
+  unit gaps and resolving `cue("clip:name:word")`. `itts schema scan-event` prints its JSON
+  Schema (`scan-job` the request's). Format changes that remove or redefine a field bump
+  `version`; ignore unknown fields and event types.
 
 ## 4. Errors and exit codes
 

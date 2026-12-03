@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here.
 
+## 0.6.0
+
+- Added `itts scan` (clade:RFC-51 P1): transcribes a long recording (up to
+  4 hours) on the Apple GPU into JSON Lines — a `scan` header, one `segment`
+  per speech segment (at most 25 s) with per-character or per-word `units`
+  and the segment's language, emotion and audio event, then `done`. An hour
+  of Mandarin takes about 25 s on a free GPU with the same CER as ONNX
+  Paraformer on the same segments (4.97%). `itts schema scan-job` and
+  `scan-event` print the schemas.
+- Added FSMN-VAD on MLX with FunASR's end-point rules, cutting speech longer
+  than `--max-segment-secs` at its quietest moment.
+- `--runtime mlx` now runs Paraformer-large too (official FunASR GGUF f16
+  weights, downloaded on first use, pinned and BLAKE3-checked). Recognition
+  runs batches of padded segments with masks that keep each result identical
+  to recognizing it alone.
+- Long recordings decode as a stream from the file instead of being read into
+  memory first.
+- Added `make scan-eval` (CER against a reference and timed runs with the
+  GPU load recorded).
+
 ## 0.5.0
 
 - Added an MLX runtime for speech recognition (clade:RFC-51 P0): `itts listen`

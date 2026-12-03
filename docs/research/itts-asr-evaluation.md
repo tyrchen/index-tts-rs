@@ -213,3 +213,29 @@ make asr-eval ASR_EVAL_MANIFEST=target/asr-eval/manifest.jsonl
 make asr-eval-mlx ASR_EVAL_MANIFEST=~/.cache/index-tts-rs/asr-eval/manifest.jsonl ASR_EVAL_ARGS="--socket <daemon socket>"
 make asr-bench ASR_BENCH_ARGS="--runtime mlx --model sense-voice --runs 50 ten.wav"
 ```
+
+## 8. 长录音转写 `itts scan`（clade:RFC-51 P1，2026-12-03）
+
+- 素材：LibriVox《呐喊》前四篇（李菁朗读，Public Domain Mark 1.0，archive.org `call_to_arms_jl_librivox`），拼成 3713.3 s 的单个文件；参考文本取自中文维基文库（原文公有领域，编辑贡献 CC BY-SA 4.0），加上听写整理的 LibriVox 片头片尾，共 12886 字。
+- 对照组：同一份 VAD 切段（384 段，0.68–24.4 s，中位 8.4 s）逐段送 sherpa-onnx Paraformer-large int8。
+- CER 以去标点、简体、字为单位的编辑距离计算（`tools/scan_eval.py cer`）。
+
+| 篇 | MLX scan CER | ONNX 逐段 CER |
+|---|---|---|
+| 自序 | 4.75% | 4.82% |
+| 狂人日记 | 5.60% | 5.55% |
+| 孔乙己 | 4.98% | 5.02% |
+| 药 | 4.47% | 4.42% |
+| **合计** | **4.97%** | **4.97%** |
+
+MLX 与 ONNX 两份转写之间的差异为 0.33%（f16 与 int8 量化）。
+
+| 墙钟（Apple M5 Pro） | 运行前 GPU 占用 | scan 总耗时 | 其中识别 | VAD | 解码 |
+|---|---|---|---|---|---|
+| 最好一次 | 低 | 25.3 s | 23.2 s | 1.3 s | 0.1 s |
+| `make scan-eval` 两轮共 6 次 | 93–100%（其他会话的 luomo / chime 占用） | 33.2–39.3 s，中位约 36 s | 31.0–34.5 s | 1.1–1.4 s | 0.1 s |
+| ONNX 逐段（CPU 4 线程） | — | — | 122 s | — | — |
+
+字级时间：Paraformer token 经 SenseVoice CTC 强制对齐，相对 ONNX Paraformer 时间戳模型（40 句、421 个 token）起点绝对误差中位 20 ms、P90 60 ms；仅用 CIF 峰值（校准 +1 帧）为 60 / 160 ms。批处理 16 段短句 145 ms，逐段 553 ms，文本一致。
+
+结论：精度达标（差 0.00 个百分点，门槛 0.5）；30 s 目标在 GPU 空闲时达成，GPU 被其他任务占满（93–100%）时 33–39 s。复现：`make scan-eval`（录音与参考文本放在 `SCAN_EVAL_DIR`，来源见其中的 `SOURCES.md`）。

@@ -6,6 +6,8 @@ pub mod doctor;
 #[cfg(feature = "asr")]
 pub mod listen;
 pub mod models;
+#[cfg(feature = "asr")]
+pub mod scan;
 pub mod synth;
 #[cfg(feature = "asr")]
 pub mod verify;
@@ -90,6 +92,10 @@ pub enum SchemaTarget {
     VerifyJob,
     /// JSON Schema of `itts verify --output json` (`VerifyResult`).
     VerifyResult,
+    /// JSON Schema of the scan request (`ScanJob`).
+    ScanJob,
+    /// JSON Schema of one `itts scan` JSON Lines event (`ScanEvent`).
+    ScanEvent,
 }
 
 /// Runs `itts annotate`.
@@ -162,6 +168,8 @@ pub fn schema(target: SchemaTarget) -> Result<()> {
         SchemaTarget::ListenResult => json_schema(SchemaKind::ListenResult),
         SchemaTarget::VerifyJob => json_schema(SchemaKind::VerifyJob),
         SchemaTarget::VerifyResult => json_schema(SchemaKind::VerifyResult),
+        SchemaTarget::ScanJob => json_schema(SchemaKind::ScanJob),
+        SchemaTarget::ScanEvent => json_schema(SchemaKind::ScanEvent),
         SchemaTarget::Controls => to_value(catalog())?,
     };
     OutputMode::Json.emit(&value, |_| Ok(()))

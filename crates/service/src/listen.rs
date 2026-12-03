@@ -2,10 +2,10 @@
 //! `listen`, MCP `listen`), returning [`ListenResult`]: the recognized text and one timed token
 //! per CJK character or Latin word.
 //!
-//! The recognizers (`SenseVoice`, `Paraformer`, `Parakeet` on sherpa-onnx; `SenseVoice` also on
-//! MLX) are non-autoregressive and run without inverse text normalization, so stutters, repeats
-//! and numbers come back as spoken. Running a job needs the `asr` feature; the job and result types
-//! are always available.
+//! The recognizers (`SenseVoice`, `Paraformer`, `Parakeet` on sherpa-onnx; `SenseVoice` and
+//! `Paraformer` also on MLX) are non-autoregressive and run without inverse text normalization, so
+//! stutters, repeats and numbers come back as spoken. Running a job needs the `asr` feature; the
+//! job and result types are always available.
 
 use std::{
     path::{Path, PathBuf},
@@ -51,8 +51,8 @@ pub struct ListenJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[builder(setter(into))]
     pub model: Option<String>,
-    /// Runtime: `onnx` (sherpa-onnx on the CPU, default) or `mlx` (Apple GPU; `sense-voice`
-    /// only). MLX `sense-voice` also reports the language, emotion and audio event.
+    /// Runtime: `onnx` (sherpa-onnx on the CPU, default) or `mlx` (Apple GPU; `sense-voice` and
+    /// `paraformer`). MLX `sense-voice` also reports the language, emotion and audio event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[builder(setter(into))]
     pub runtime: Option<String>,
@@ -147,7 +147,7 @@ pub(crate) fn check_audio_path(path: &Path, policy: PathPolicy) -> Result<(), Se
 }
 
 /// The recognizer language for an itts language.
-fn spoken_language(language: Language) -> Result<SpokenLanguage, ServiceError> {
+pub(crate) fn spoken_language(language: Language) -> Result<SpokenLanguage, ServiceError> {
     match language {
         Language::Zh => Ok(SpokenLanguage::Zh),
         Language::ZhEn => Ok(SpokenLanguage::ZhEn),
@@ -288,9 +288,9 @@ const fn is_false(value: &bool) -> bool {
 }
 
 #[cfg(feature = "asr")]
-pub(crate) use run::listen_tokens;
-#[cfg(feature = "asr")]
 pub use run::run_listen;
+#[cfg(feature = "asr")]
+pub(crate) use run::{listen_tokens, tag};
 
 #[cfg(feature = "asr")]
 mod run {
@@ -380,7 +380,7 @@ mod run {
         Ok((result, transcript.tokens))
     }
 
-    fn tag(tag: Tag) -> RecognizedTag {
+    pub(crate) fn tag(tag: Tag) -> RecognizedTag {
         RecognizedTag {
             label: tag.label,
             score: tag.score,

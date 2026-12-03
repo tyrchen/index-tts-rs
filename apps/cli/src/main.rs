@@ -27,7 +27,7 @@ use index_tts_rs_core::config::EngineConfig;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(feature = "asr")]
-use crate::commands::{listen::ListenArgs, verify::VerifyArgs};
+use crate::commands::{listen::ListenArgs, scan::ScanArgs, verify::VerifyArgs};
 use crate::{
     commands::{
         AnnotateArgs, SchemaTarget, align::AlignArgs, annotate, daemon::DaemonCommand, doctor,
@@ -72,6 +72,10 @@ enum Commands {
     /// / per-word timings.
     #[cfg(feature = "asr")]
     Listen(Box<ListenArgs>),
+    /// Transcribe a long recording on the Apple GPU: speech segments with timed characters and
+    /// words, language, emotion, and audio events, as JSON Lines.
+    #[cfg(feature = "asr")]
+    Scan(Box<ScanArgs>),
     /// Check that a recording says its script: alignment plus recognition, compared into
     /// findings (repeats, omissions, insertions, substitutions, numbers) with times.
     #[cfg(feature = "asr")]
@@ -170,6 +174,8 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Listen(args) => {
             commands::listen::run(globals.engine_config()?, *args, output).await
         }
+        #[cfg(feature = "asr")]
+        Commands::Scan(args) => commands::scan::run(globals.engine_config()?, *args, output).await,
         #[cfg(feature = "asr")]
         Commands::Verify(args) => {
             commands::verify::run(globals.engine_config()?, *args, output).await

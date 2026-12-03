@@ -8,6 +8,7 @@
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -28,8 +29,10 @@ use tracing::{debug, info};
 use crate::{
     ASR_SAMPLE_RATE,
     error::{AsrError, Result},
-    mlx::{MlxModel, MlxStream, Tag},
-    models::{AsrModel, AsrRuntime, ModelFiles, Recognizer, ensure, resolve},
+    mlx::{MlxModel, MlxStream, Tag, Vad, VadOptions, recognize_tagged},
+    models::{
+        AsrModel, AsrRuntime, ModelFiles, Recognizer, ensure, ensure_vad, resolve, resolve_vad,
+    },
     tokens::{HeardToken, RawToken, heard_tokens},
 };
 
@@ -65,6 +68,18 @@ enum Command {
         files: ModelFiles,
         samples: Vec<f32>,
         reply: Sender<Result<Transcript>>,
+    },
+    Scan {
+        text: ModelFiles,
+        tagger: ModelFiles,
+        segments: Vec<Vec<f32>>,
+        reply: Sender<Result<Vec<Transcript>>>,
+    },
+    DetectSpeech {
+        path: PathBuf,
+        samples: Arc<[f32]>,
+        options: VadOptions,
+        reply: Sender<Result<Vec<(f32, f32)>>>,
     },
     Evict {
         reply: Sender<usize>,
@@ -171,6 +186,86 @@ impl AsrEngine {
         ensure(recognizer).await
     }
 
+    /// Recognizes a batch of scan segments on MLX in one pass per model: `model` (`Paraformer`
+    /// or `SenseVoice`) for the text, `SenseVoice` for each segment's language, emotion and audio
+    /// event. `Paraformer` tokens are timed by forced alignment on `SenseVoice`'s CTC output.
+    /// Load and recognition times are those of the whole batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AsrError::InvalidArgument`] when `model` has no MLX port,
+    /// [`AsrError::ModelUnavailable`] when a model cannot be downloaded or loaded,
+    /// [`AsrError::Inference`] when a computation fails, or [`AsrError::Actor`] when the worker
+    /// has stopped.
+    pub async fn scan_segments(
+        &self,
+        model: AsrModel,
+        segments: Vec<Vec<f32>>,
+    ) -> Result<Vec<Transcript>> {
+        let (text, text_downloaded) = self.files(Recognizer::new(model, AsrRuntime::Mlx)?).await?;
+        let (tagger, tagger_downloaded) = self
+            .files(Recognizer::new(AsrModel::SenseVoice, AsrRuntime::Mlx)?)
+            .await?;
+        let (reply, reply_rx) = flume::bounded(1);
+        self.cmd_tx
+            .send_async(Command::Scan {
+                text,
+                tagger,
+                segments,
+                reply,
+            })
+            .await
+            .map_err(|_| AsrError::actor("the recognizer worker has stopped"))?;
+        let mut transcripts = reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| AsrError::actor("the recognizer worker dropped the request"))??;
+        for transcript in &mut transcripts {
+            transcript.downloaded = text_downloaded || tagger_downloaded;
+        }
+        Ok(transcripts)
+    }
+
+    /// Speech spans `(start, end)` in seconds of 16 kHz mono `samples` (FSMN-VAD on MLX), each
+    /// at most `options.max_segment_frames` long; downloads the detector first when it is not
+    /// cached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AsrError::ModelUnavailable`] when the detector cannot be downloaded or loaded,
+    /// [`AsrError::Inference`] when the computation fails, or [`AsrError::Actor`] when the worker
+    /// has stopped.
+    pub async fn detect_speech(
+        &self,
+        samples: Arc<[f32]>,
+        options: VadOptions,
+    ) -> Result<Vec<(f32, f32)>> {
+        let path = if let Ok(path) = resolve_vad() {
+            path
+        } else {
+            let _permit = self
+                .downloads
+                .acquire()
+                .await
+                .map_err(|_| AsrError::actor("model downloads are closed"))?;
+            ensure_vad().await?.0
+        };
+        let (reply, reply_rx) = flume::bounded(1);
+        self.cmd_tx
+            .send_async(Command::DetectSpeech {
+                path,
+                samples,
+                options,
+                reply,
+            })
+            .await
+            .map_err(|_| AsrError::actor("the recognizer worker has stopped"))?;
+        reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| AsrError::actor("the recognizer worker dropped the request"))?
+    }
+
     /// Unloads every resident recognizer; returns how many were loaded.
     ///
     /// # Errors
@@ -247,6 +342,7 @@ fn spawn_worker(
             Worker {
                 onnx: BTreeMap::new(),
                 mlx: BTreeMap::new(),
+                vad: None,
                 stream: None,
                 loaded,
             }
@@ -260,6 +356,8 @@ fn spawn_worker(
 struct Worker {
     onnx: BTreeMap<AsrModel, OfflineRecognizer>,
     mlx: BTreeMap<AsrModel, MlxModel>,
+    /// The voice activity detector, loaded on first use.
+    vad: Option<Vad>,
     /// GPU stream of every MLX computation, created on first MLX use.
     stream: Option<MlxStream>,
     loaded: Arc<ArcSwap<Vec<Recognizer>>>,
@@ -284,10 +382,27 @@ impl Worker {
                 } => {
                     let _ = reply.send(self.transcribe(&files, &samples));
                 }
+                Command::Scan {
+                    text,
+                    tagger,
+                    segments,
+                    reply,
+                } => {
+                    let _ = reply.send(self.scan(&text, &tagger, &segments));
+                }
+                Command::DetectSpeech {
+                    path,
+                    samples,
+                    options,
+                    reply,
+                } => {
+                    let _ = reply.send(self.detect_speech(&path, &samples, &options));
+                }
                 Command::Evict { reply } => {
                     let count = self.onnx.len() + self.mlx.len();
                     self.onnx.clear();
                     self.mlx.clear();
+                    self.vad = None;
                     self.publish();
                     let _ = reply.send(count);
                 }
@@ -336,6 +451,62 @@ impl Worker {
             AsrRuntime::Onnx => self.recognize_onnx(recognizer.model, samples)?,
             AsrRuntime::Mlx => self.recognize_mlx(recognizer.model, samples)?,
         };
+        Ok(Self::finish(
+            recognizer,
+            recognition,
+            samples,
+            load_ms,
+            t_recognize,
+        ))
+    }
+
+    /// A batch of scan segments: text from `text`, tags (and alignment) from `tagger`, on MLX.
+    fn scan(
+        &mut self,
+        text: &ModelFiles,
+        tagger: &ModelFiles,
+        segments: &[Vec<f32>],
+    ) -> Result<Vec<Transcript>> {
+        let started = Instant::now();
+        let loaded_now = self.ensure_loaded(text)? | self.ensure_loaded(tagger)?;
+        let load_ms = if loaded_now {
+            started.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+        let t_recognize = Instant::now();
+        let missing = || AsrError::actor("recognizer missing after load");
+        let text_model = self.mlx.get(&text.recognizer.model).ok_or_else(missing)?;
+        let tag_model = self.mlx.get(&tagger.recognizer.model).ok_or_else(missing)?;
+        let stream = self.stream.as_ref().ok_or_else(missing)?;
+        let items: Vec<&[f32]> = segments.iter().map(Vec::as_slice).collect();
+        let out = stream.run(|| recognize_tagged(text_model, tag_model, &items))?;
+        Ok(out
+            .into_iter()
+            .zip(segments)
+            .map(|(out, samples)| {
+                let recognition = Recognition {
+                    raw: out.tokens,
+                    language: out.language,
+                    emotion: out.emotion,
+                    event: out.event,
+                };
+                Self::finish(text.recognizer, recognition, samples, load_ms, t_recognize)
+            })
+            .collect())
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "sample counts stay far below f32 precision limits"
+    )]
+    fn finish(
+        recognizer: Recognizer,
+        recognition: Recognition,
+        samples: &[f32],
+        load_ms: f64,
+        t_recognize: Instant,
+    ) -> Transcript {
         let recognize_ms = t_recognize.elapsed().as_secs_f64() * 1000.0;
         let duration = samples.len() as f32 / ASR_SAMPLE_RATE as f32;
         debug!(
@@ -345,7 +516,7 @@ impl Worker {
             recognize_ms,
             "Recognized audio"
         );
-        Ok(Transcript {
+        Transcript {
             recognizer,
             tokens: heard_tokens(recognizer.model, &recognition.raw, duration),
             language: recognition.language,
@@ -354,6 +525,24 @@ impl Worker {
             downloaded: false,
             load_ms,
             recognize_ms,
+        }
+    }
+
+    fn detect_speech(
+        &mut self,
+        path: &Path,
+        samples: &[f32],
+        options: &VadOptions,
+    ) -> Result<Vec<(f32, f32)>> {
+        let stream = self.stream.get_or_insert_with(MlxStream::new);
+        stream.run(|| {
+            if self.vad.is_none() {
+                self.vad = Some(Vad::load(path)?);
+            }
+            self.vad
+                .as_ref()
+                .ok_or_else(|| AsrError::actor("detector missing after load"))?
+                .detect(samples, options)
         })
     }
 
@@ -476,10 +665,11 @@ fn recognizer_config(files: &ModelFiles) -> Result<OfflineRecognizerConfig> {
 mod tests {
     use std::f32::consts::TAU;
 
-    use super::AsrEngine;
+    use super::{AsrEngine, Transcript};
     use crate::{
         ASR_SAMPLE_RATE,
-        models::{AsrModel, AsrRuntime, Recognizer, resolve},
+        mlx::VadOptions,
+        models::{AsrModel, AsrRuntime, Recognizer, resolve, resolve_vad},
     };
 
     #[test]
@@ -523,5 +713,53 @@ mod tests {
     #[tokio::test]
     async fn test_should_recognize_with_a_cached_mlx_model() -> crate::Result<()> {
         recognize_a_tone(AsrRuntime::Mlx).await
+    }
+
+    /// Runs when the MLX `Paraformer`, `SenseVoice` and FSMN-VAD files are cached: speech spans
+    /// stay inside the recording, and a batch of scan segments matches the segments recognized
+    /// one at a time.
+    #[tokio::test]
+    #[allow(clippy::cast_precision_loss)]
+    async fn test_should_scan_segments_in_batches_like_one_at_a_time() -> crate::Result<()> {
+        let text = Recognizer::new(AsrModel::Paraformer, AsrRuntime::Mlx)?;
+        let tagger = Recognizer::new(AsrModel::SenseVoice, AsrRuntime::Mlx)?;
+        if resolve(text).is_err() || resolve(tagger).is_err() || resolve_vad().is_err() {
+            return Ok(());
+        }
+        let engine = AsrEngine::start()?;
+        let tone = |secs: u32, hz: f32| -> Vec<f32> {
+            (0..ASR_SAMPLE_RATE * secs)
+                .map(|i| 0.1 * (TAU * hz * i as f32 / ASR_SAMPLE_RATE as f32).sin())
+                .collect()
+        };
+        let mut recording = vec![0.0_f32; ASR_SAMPLE_RATE as usize];
+        recording.extend(tone(2, 300.0));
+        recording.extend(vec![0.0_f32; ASR_SAMPLE_RATE as usize]);
+        let spans = engine
+            .detect_speech(recording.into(), VadOptions::default())
+            .await?;
+        assert!(
+            spans.iter().all(|&(s, e)| 0.0 <= s && s < e && e <= 4.0),
+            "{spans:?}"
+        );
+        let segments = vec![tone(1, 220.0), tone(3, 440.0)];
+        let batch = engine
+            .scan_segments(AsrModel::Paraformer, segments.clone())
+            .await?;
+        assert_eq!(batch.len(), 2);
+        for (segment, batched) in segments.into_iter().zip(&batch) {
+            let alone = engine
+                .scan_segments(AsrModel::Paraformer, vec![segment])
+                .await?;
+            let texts = |t: &[Transcript]| -> Vec<Vec<String>> {
+                t.iter()
+                    .map(|t| t.tokens.iter().map(|u| u.text.clone()).collect())
+                    .collect()
+            };
+            assert_eq!(texts(&alone), texts(std::slice::from_ref(batched)));
+            assert!(batched.tokens.is_sorted_by(|a, b| a.start <= b.start));
+        }
+        assert_eq!(engine.loaded(), [tagger, text]);
+        Ok(())
     }
 }

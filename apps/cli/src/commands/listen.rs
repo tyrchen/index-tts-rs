@@ -35,7 +35,7 @@ pub struct ListenArgs {
     #[arg(long, short = 'm')]
     model: Option<String>,
     /// Recognizer runtime: `onnx` (sherpa-onnx on the CPU, default) or `mlx` (Apple GPU;
-    /// `sense-voice` only).
+    /// `sense-voice` and `paraformer`).
     #[arg(long)]
     runtime: Option<String>,
     /// Run in-process instead of using the warm daemon.
