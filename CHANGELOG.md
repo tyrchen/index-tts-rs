@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here.
 
+## 0.6.1
+
+- Updated `rmcp` to 3.12 (RUSTSEC-2026-0462: unbounded response body buffering in
+  Streamable HTTP clients) and `url` to 2.5.9 (RUSTSEC-2026-0592: stack overflow in
+  `Url::origin()` on nested `blob:` URLs).
+- Updated the Hugging Face Xet client to 1.8.1 and recorded maintenance-only audit
+  exceptions for `chrono` and `humantime`, which only that client pulls in.
+
 ## 0.6.0
 
 - Added `itts scan` (clade:RFC-51 P1): transcribes a long recording (up to
