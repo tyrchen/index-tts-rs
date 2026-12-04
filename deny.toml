@@ -71,6 +71,8 @@ feature-depth = 1
 # output a note when they are encountered.
 ignore = [
   { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is an unmaintained compile-time proc-macro required by mlx-rs 0.33.0; no patched upstream release is available. This exception covers only the maintenance advisory, not vulnerabilities. Revisit when mlx-rs removes paste." },
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is unmaintained; it comes only through hf-hub 1.0.0's Xet client (xet-client, xet-data, xet-runtime 1.8.1, the latest), which has no release without it. This exception covers only the maintenance advisory, not vulnerabilities. Revisit when hf-xet drops chrono." },
+  { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 is unmaintained; it comes only through hf-hub 1.0.0's xet-runtime 1.8.1 (the latest), which has no release without it. This exception covers only the maintenance advisory, not vulnerabilities. Revisit when xet-runtime drops humantime." },
   #"RUSTSEC-0000-0000",
   #{ id = "RUSTSEC-0000-0000", reason = "you can specify a reason the advisory is ignored" },
   #"a-crate-that-is-yanked@0.1.1", # you can also ignore yanked crate versions if you wish

@@ -44,12 +44,14 @@ Cargo packages the file contents, so its configuration example and tests remain
 self-contained after extraction, without maintaining two copies of the YAML.
 Keep the symlink when checking out the repository.
 
-The audit policy contains one explicit maintenance exception:
+The audit policy contains three explicit maintenance exceptions, each limited to an
+unmaintained-crate notice with no maintained upstream alternative:
 [`RUSTSEC-2024-0436`](https://rustsec.org/advisories/RUSTSEC-2024-0436) for
-`paste 1.0.15`, the compile-time macro dependency of `mlx-rs 0.33.0`. There is no
-patched upstream version for this maintenance notice. The exception does not
-suppress vulnerability advisories; review it when updating MLX. `cargo audit`
-continues to print the maintenance warning.
+`paste 1.0.15`, the compile-time macro dependency of `mlx-rs 0.33.0`;
+[`RUSTSEC-2026-0543`](https://rustsec.org/advisories/RUSTSEC-2026-0543) for `chrono` and
+[`RUSTSEC-2026-0542`](https://rustsec.org/advisories/RUSTSEC-2026-0542) for `humantime`, both pulled in only
+by `hf-hub`'s Xet client. The exceptions do not suppress vulnerability advisories; review them when updating
+MLX or `hf-hub`. `cargo audit` continues to print the maintenance warnings.
 
 ## Verify model-dependent behavior
 
