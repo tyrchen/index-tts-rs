@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import time
@@ -101,7 +102,9 @@ def cmd_time(args: argparse.Namespace) -> None:
         done = [json.loads(line) for line in out.splitlines() if line.startswith("{")][-1]
         runs.append({"gpuBusyBefore": busy, "wallSecs": round(wall, 2), "timings": done["timings"]})
     walls = sorted(r["wallSecs"] for r in runs)
-    print(json.dumps({"runs": runs, "minSecs": walls[0], "medianSecs": walls[len(walls) // 2]}, indent=1))
+    # gpu-slot (when the Makefile found it) says whether these scans had the GPU to themselves.
+    lease = os.environ.get("GPU_SLOT_LEASE")
+    print(json.dumps({"gpuLease": lease, "runs": runs, "minSecs": walls[0], "medianSecs": walls[len(walls) // 2]}, indent=1))
 
 
 def main() -> None:

@@ -198,15 +198,23 @@ asr-bench:
 # `itts scan` on a long recording (clade:RFC-51 P1): scan it, recognize the same segments with
 # ONNX Paraformer one by one, and compare both with the reference (CER per chapter), then time
 # three scans. SCAN_EVAL_DIR holds podcast-60min.wav and reference.jsonl (sources in SOURCES.md).
+# The scan shares the Apple GPU lease and the timed scans take it exclusively, after waiting for the GPU to idle
+# (`gpu-slot`, `cargo install --registry chromatin gpu-slot`): other MLX work on this Mac stretches a scan by a third.
+# gpu-slot.json records the lease wait and the GPU utilization before and during the timed scans. Without gpu-slot
+# the steps run unleased after a warning.
 SCAN_EVAL_DIR ?= target/scan-eval/
 SCAN_EVAL_UV = uv run -q --python 3.12 --no-project --with rapidfuzz python -I tools/scan_eval.py
 ITTS_BIN ?= itts
+GPU_SLOT ?= $(shell command -v gpu-slot 2>/dev/null)
+GPU_SLOT_MISSING = printf 'gpu-slot not installed; running without a GPU lease (cargo install --registry chromatin gpu-slot)\n' >&2;
+# $(call gpu-slot,<--exclusive|--shared>,<purpose>[,<record file>])
+gpu-slot = $(if $(GPU_SLOT),$(GPU_SLOT) run $(1) --project index-tts-rs --purpose '$(2)'$(if $(3), --record '$(3)') --,$(GPU_SLOT_MISSING))
 
 scan-eval:
-	@$(ITTS_BIN) scan "$(SCAN_EVAL_DIR)podcast-60min.wav" --lang zh --out "$(SCAN_EVAL_DIR)scan.jsonl"
+	@$(call gpu-slot,--shared,scan-eval scan) $(ITTS_BIN) scan "$(SCAN_EVAL_DIR)podcast-60min.wav" --lang zh --out "$(SCAN_EVAL_DIR)scan.jsonl"
 	@cargo run --release --locked -q -p index-tts-rs-asr --example asr_bench -- --runtime onnx --model paraformer --segments "$(SCAN_EVAL_DIR)scan.jsonl" > "$(SCAN_EVAL_DIR)onnx-segments.jsonl"
 	@$(SCAN_EVAL_UV) cer "$(SCAN_EVAL_DIR)scan.jsonl" "$(SCAN_EVAL_DIR)onnx-segments.jsonl" "$(SCAN_EVAL_DIR)reference.jsonl" | tee "$(SCAN_EVAL_DIR)cer.json"
-	@$(SCAN_EVAL_UV) time "$(SCAN_EVAL_DIR)podcast-60min.wav" --runs 3 --bin "$(ITTS_BIN)" | tee "$(SCAN_EVAL_DIR)time.json"
+	@$(call gpu-slot,--exclusive,scan-eval time,$(SCAN_EVAL_DIR)gpu-slot.json) $(SCAN_EVAL_UV) time "$(SCAN_EVAL_DIR)podcast-60min.wav" --runs 3 --bin "$(ITTS_BIN)" | tee "$(SCAN_EVAL_DIR)time.json"
 
 check-agent-sync:
 	@cmp -s CLAUDE.md AGENTS.md || { \
