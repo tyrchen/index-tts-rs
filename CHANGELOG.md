@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here.
 
+## 0.6.2
+
+- `itts models pull` no longer requires `config.yaml` and `glossary.yaml`, which the
+  `yunfengwang/IndexTTS-2.5-mlx` repository does not have. It downloads the engine's
+  required files (`REQUIRED_MODEL_FILES`, now public in `index-tts-rs-core`) plus the
+  remaining weight artifacts, and derives the snapshot directory from a downloaded
+  required file, so a lost model cache can be restored with the official command.
+
 ## 0.6.1
 
 - Updated `rmcp` to 3.12 (RUSTSEC-2026-0462: unbounded response body buffering in

@@ -46,8 +46,8 @@ pub use gpt::{
 };
 pub use loader::{
     FilteredWeights, HIFI_MODEL_REPO, HIFI_MODEL_REVISION, HIFI_WEIGHTS_BLAKE3, LoadedTensor,
-    ModelWeightKind, SEMANTIC_ACTIVE_LAYERS, SPK_PROJ_IN_DIM, SPK_PROJ_OUT_DIM, SafeTensorsLoader,
-    SpkProjWeights, resolve_hifi_weights, resolve_model_dir,
+    ModelWeightKind, REQUIRED_MODEL_FILES, SEMANTIC_ACTIVE_LAYERS, SPK_PROJ_IN_DIM,
+    SPK_PROJ_OUT_DIM, SafeTensorsLoader, SpkProjWeights, resolve_hifi_weights, resolve_model_dir,
 };
 pub use regulator::{
     LR_CHANNELS, LR_IN_CHANNELS, LR_NORM_EPS, LR_NUM_BLOCKS, LengthRegulator,

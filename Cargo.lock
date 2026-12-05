@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-asr"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-cli"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "approx",
  "arc-swap",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-director"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "config",
  "index-tts-rs-core",
@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-server"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1942,7 +1942,7 @@ dependencies = [
 
 [[package]]
 name = "index-tts-rs-service"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "index-tts-rs-asr",

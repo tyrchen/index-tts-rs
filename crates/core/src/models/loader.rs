@@ -35,7 +35,10 @@ pub const HIFI_MODEL_REVISION: &str = "291b7810dcd42e111b114fcc6cf07d0d021b9bea"
 pub const HIFI_WEIGHTS_BLAKE3: &str =
     "e104610625b3a16b05f88dad36a26b7c47e7554c15011da64331988bba1007e2";
 
-const REQUIRED_MODEL_FILES: [&str; 4] = [
+/// Files a snapshot directory must contain for the engine to accept it. `itts models pull`
+/// downloads these first; anything else in the repository (`config.yaml`, `glossary.yaml`, …) is
+/// optional.
+pub const REQUIRED_MODEL_FILES: [&str; 4] = [
     "gpt_int8.safetensors",
     "cfm_estimator.safetensors",
     "spk_proj.npz",
