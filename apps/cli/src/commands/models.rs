@@ -16,8 +16,8 @@ use hf_hub::{
 use index_tts_rs_core::{
     config::{DEFAULT_MODEL_REPO, EngineConfig},
     models::{
-        HIFI_MODEL_REPO, HIFI_MODEL_REVISION, ModelWeightKind, resolve_hifi_weights,
-        resolve_model_dir,
+        HIFI_MODEL_REPO, HIFI_MODEL_REVISION, ModelWeightKind, REQUIRED_MODEL_FILES,
+        resolve_hifi_weights, resolve_model_dir,
     },
 };
 use index_tts_rs_service::ServiceError;
@@ -27,21 +27,26 @@ use tokio::{fs, task::spawn_blocking};
 
 use crate::{daemon::lifecycle::display_path, output::OutputMode};
 
-/// Every file the engine needs from the model repository.
-const REQUIRED_REPO_FILES: &[&str] = &[
-    "config.yaml",
-    "glossary.yaml",
-    "multilingual_zh_ja_yue_char_del.tiktoken",
-    "spk_proj.npz",
-    "gpt_int8.safetensors",
-    "cfm_estimator.safetensors",
-    "raw/semantic_model.safetensors",
-    "raw/emo.safetensors",
-    "raw/campplus.safetensors",
-    "raw/length_regulator.safetensors",
-    "raw/semantic_codec.safetensors",
-    "raw/bigvgan.safetensors",
-];
+/// Every file the engine needs from the model repository: the snapshot's required files, then the
+/// remaining weight artifacts. Optional repository files such as `config.yaml` are not fetched.
+fn repo_files() -> Vec<&'static str> {
+    let mut files = REQUIRED_MODEL_FILES.to_vec();
+    for kind in ModelWeightKind::ALL {
+        let path = kind.relative_path();
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// The snapshot directory that holds `relative` once it is downloaded to `downloaded`.
+fn snapshot_root_of(downloaded: &Path, relative: &str) -> Option<PathBuf> {
+    downloaded
+        .ancestors()
+        .nth(relative.split('/').count())
+        .map(Path::to_path_buf)
+}
 const MIB: f64 = 1024.0 * 1024.0;
 
 /// Model subcommands.
@@ -165,9 +170,10 @@ async fn download(repo: &str, output: OutputMode) -> Result<PathBuf> {
     let client = HFClient::new().context("failed to initialize Hugging Face Hub client")?;
     let (owner, name) = split_id(repo);
     let hf_repo = client.model(owner, name);
-    let total = REQUIRED_REPO_FILES.len();
+    let files = repo_files();
+    let total = files.len();
     let mut snapshot_root = None;
-    for (index, &rel) in REQUIRED_REPO_FILES.iter().enumerate() {
+    for (index, &rel) in files.iter().enumerate() {
         let reporter = FileReporter {
             output,
             label: format!("[{}/{total}] {rel}", index + 1),
@@ -180,8 +186,8 @@ async fn download(repo: &str, output: OutputMode) -> Result<PathBuf> {
             .send()
             .await
             .with_context(|| format!("failed to download `{rel}` from `{repo}`"))?;
-        if rel == "config.yaml" {
-            snapshot_root = downloaded.parent().map(Path::to_path_buf);
+        if snapshot_root.is_none() && REQUIRED_MODEL_FILES.contains(&rel) {
+            snapshot_root = snapshot_root_of(&downloaded, rel);
         }
     }
     let root =
@@ -290,4 +296,40 @@ impl ProgressHandler for FileReporter {
 )]
 fn to_mib(bytes: u64) -> f64 {
     bytes as f64 / MIB
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_request_every_required_file_and_no_optional_repo_file() {
+        let files = repo_files();
+        for required in REQUIRED_MODEL_FILES {
+            assert!(files.contains(&required), "{required} missing");
+        }
+        for kind in ModelWeightKind::ALL {
+            assert!(files.contains(&kind.relative_path()));
+        }
+        assert!(!files.contains(&"config.yaml"));
+        assert!(!files.contains(&"glossary.yaml"));
+        let mut unique = files.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), files.len());
+    }
+
+    #[test]
+    fn test_should_derive_snapshot_root_from_required_file_path() {
+        let top = Path::new("/hub/models--a--b/snapshots/rev/gpt_int8.safetensors");
+        assert_eq!(
+            snapshot_root_of(top, "gpt_int8.safetensors"),
+            Some(PathBuf::from("/hub/models--a--b/snapshots/rev"))
+        );
+        let nested = Path::new("/hub/models--a--b/snapshots/rev/raw/emo.safetensors");
+        assert_eq!(
+            snapshot_root_of(nested, "raw/emo.safetensors"),
+            Some(PathBuf::from("/hub/models--a--b/snapshots/rev"))
+        );
+    }
 }
