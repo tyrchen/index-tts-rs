@@ -1,22 +1,23 @@
-//! Stage 0 Semantic Encoder (`facebook/w2v-bert-2.0`, `raw/semantic_model.safetensors`).
+//! Stage 0 Semantic Encoder (`facebook/w2v-bert-2.0`, `raw/semantic_model.safetensors`) on
+//! native Apple Metal.
 //!
-//! Runs the `FeatureProjection(160 -> 1024)` and the first 17 Conformer encoder layers
-//! (`0..=16`, corresponding to `hidden_states[17]`), followed by per-channel normalization
-//! `(h - _mean) / _std`. Layers `17..=23` and `masked_spec_embed` are stripped at load time,
-//! saving 677.1 MB of memory.
+//! Runs `FeatureProjection(160 -> 1024)` and the first 17 Conformer encoder layers (`0..=16`)
+//! using fused online-softmax relative-key attention (`rel_key_attn_f32`, zero `[T, T, 64]` or
+//! `[B, 16, T, T]` intermediate tensors), followed by pre-folded `(h - _mean) / _std`.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use mlx_rs::{
-    Array,
-    fast::layer_norm,
-    nn::silu,
-    ops::{addmm, conv1d, einsum, indexing::TryIndexOp, pad, select, sigmoid, softmax_axis},
+use index_tts_metal_runtime::{
+    BufferSlice, CommandBatch, MetalBuffer, ScratchArena,
+    ops::{BinaryOp, GatedSplitMode, UnaryAct},
 };
 
 use crate::{
     error::{IndexTtsError, Result},
-    models::{FilteredWeights, ModelWeightKind, SEMANTIC_ACTIVE_LAYERS, SafeTensorsLoader},
+    models::{
+        CoreMetal, FilteredWeights, ModelWeightKind, SEMANTIC_ACTIVE_LAYERS, SafeTensorsLoader,
+        Tensor, metal::metal_err,
+    },
 };
 
 /// Input acoustic feature dimension (`160`, from `w2v_features`).
@@ -46,369 +47,610 @@ const ATTN_SCALE: f32 = 0.125;
 
 #[derive(Debug, Clone)]
 struct FeatureProjection {
-    ln_weight: Array,
-    ln_bias: Array,
-    proj_weight: Array,
-    proj_bias: Array,
+    ln_weight: Arc<MetalBuffer>,
+    ln_bias: Arc<MetalBuffer>,
+    proj_weight: Arc<MetalBuffer>,
+    proj_bias: Arc<MetalBuffer>,
 }
 
 impl FeatureProjection {
-    fn from_weights(weights: &FilteredWeights) -> Result<Self> {
+    fn from_weights(weights: &FilteredWeights, rt: &CoreMetal) -> Result<Self> {
         Ok(Self {
-            ln_weight: weights.tensor_array_shaped(
+            ln_weight: weights.tensor_metal_shaped(
                 "feature_projection.layer_norm.weight",
                 &[SEMANTIC_FEAT_DIM],
+                rt,
             )?,
-            ln_bias: weights
-                .tensor_array_shaped("feature_projection.layer_norm.bias", &[SEMANTIC_FEAT_DIM])?,
-            proj_weight: weights.tensor_array_shaped(
+            ln_bias: weights.tensor_metal_shaped(
+                "feature_projection.layer_norm.bias",
+                &[SEMANTIC_FEAT_DIM],
+                rt,
+            )?,
+            proj_weight: weights.tensor_metal_shaped(
                 "feature_projection.projection.weight",
                 &[SEMANTIC_DIM, SEMANTIC_FEAT_DIM],
+                rt,
             )?,
-            proj_bias: weights
-                .tensor_array_shaped("feature_projection.projection.bias", &[SEMANTIC_DIM])?,
+            proj_bias: weights.tensor_metal_shaped(
+                "feature_projection.projection.bias",
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
         })
     }
 
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let normed = layer_norm(
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        rows: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let normed = arena.alloc_f32(rows * SEMANTIC_FEAT_DIM)?;
+        rt.ops.layernorm_f32(
+            batch,
             x,
-            Some(&self.ln_weight),
-            Some(&self.ln_bias),
+            Some(self.ln_weight.as_slice()),
+            Some(self.ln_bias.as_slice()),
+            normed,
+            rows,
+            SEMANTIC_FEAT_DIM,
             SEMANTIC_NORM_EPS,
-        )?;
-        Ok(addmm(
-            &self.proj_bias,
-            &normed,
-            self.proj_weight.t(),
-            None,
-            None,
-        )?)
+        );
+        rt.ops.matmul_f32(
+            batch,
+            normed,
+            self.proj_weight.as_slice(),
+            Some(self.proj_bias.as_slice()),
+            dst,
+            rows,
+            SEMANTIC_FEAT_DIM,
+            SEMANTIC_DIM,
+        );
+        arena.restore(mark);
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
 struct FeedForward {
-    inter_weight: Array,
-    inter_bias: Array,
-    out_weight: Array,
-    out_bias: Array,
+    inter_weight: Arc<MetalBuffer>,
+    inter_bias: Arc<MetalBuffer>,
+    out_weight: Arc<MetalBuffer>,
+    out_bias: Arc<MetalBuffer>,
 }
 
 impl FeedForward {
-    fn from_weights(weights: &FilteredWeights, prefix: &str) -> Result<Self> {
+    fn from_weights(weights: &FilteredWeights, prefix: &str, rt: &CoreMetal) -> Result<Self> {
         Ok(Self {
-            inter_weight: weights.tensor_array_shaped(
+            inter_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.intermediate_dense.weight"),
                 &[SEMANTIC_INTERMEDIATE, SEMANTIC_DIM],
+                rt,
             )?,
-            inter_bias: weights.tensor_array_shaped(
+            inter_bias: weights.tensor_metal_shaped(
                 &format!("{prefix}.intermediate_dense.bias"),
                 &[SEMANTIC_INTERMEDIATE],
+                rt,
             )?,
-            out_weight: weights.tensor_array_shaped(
+            out_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.output_dense.weight"),
                 &[SEMANTIC_DIM, SEMANTIC_INTERMEDIATE],
+                rt,
             )?,
-            out_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.output_dense.bias"), &[SEMANTIC_DIM])?,
+            out_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.output_dense.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
         })
     }
 
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let h = addmm(&self.inter_bias, x, self.inter_weight.t(), None, None)?;
-        let h = silu(&h)?;
-        Ok(addmm(&self.out_bias, &h, self.out_weight.t(), None, None)?)
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        rows: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let h = arena.alloc_f32(rows * SEMANTIC_INTERMEDIATE)?;
+        rt.ops.matmul_f32(
+            batch,
+            x,
+            self.inter_weight.as_slice(),
+            Some(self.inter_bias.as_slice()),
+            h,
+            rows,
+            SEMANTIC_DIM,
+            SEMANTIC_INTERMEDIATE,
+        );
+        rt.ops
+            .unary_act_f32(batch, h, h, rows * SEMANTIC_INTERMEDIATE, UnaryAct::Silu);
+        rt.ops.matmul_f32(
+            batch,
+            h,
+            self.out_weight.as_slice(),
+            Some(self.out_bias.as_slice()),
+            dst,
+            rows,
+            SEMANTIC_INTERMEDIATE,
+            SEMANTIC_DIM,
+        );
+        arena.restore(mark);
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
 struct RelativeKeySelfAttention {
-    q_weight: Array,
-    q_bias: Array,
-    k_weight: Array,
-    k_bias: Array,
-    v_weight: Array,
-    v_bias: Array,
-    out_weight: Array,
-    out_bias: Array,
-    distance_embedding: Array,
+    q_weight: Arc<MetalBuffer>,
+    q_bias: Arc<MetalBuffer>,
+    k_weight: Arc<MetalBuffer>,
+    k_bias: Arc<MetalBuffer>,
+    v_weight: Arc<MetalBuffer>,
+    v_bias: Arc<MetalBuffer>,
+    out_weight: Arc<MetalBuffer>,
+    out_bias: Arc<MetalBuffer>,
+    distance_embedding: Arc<MetalBuffer>,
 }
 
 impl RelativeKeySelfAttention {
-    fn from_weights(weights: &FilteredWeights, prefix: &str) -> Result<Self> {
+    fn from_weights(weights: &FilteredWeights, prefix: &str, rt: &CoreMetal) -> Result<Self> {
         Ok(Self {
-            q_weight: weights.tensor_array_shaped(
+            q_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.linear_q.weight"),
                 &[SEMANTIC_DIM, SEMANTIC_DIM],
+                rt,
             )?,
-            q_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.linear_q.bias"), &[SEMANTIC_DIM])?,
-            k_weight: weights.tensor_array_shaped(
+            q_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.linear_q.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
+            k_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.linear_k.weight"),
                 &[SEMANTIC_DIM, SEMANTIC_DIM],
+                rt,
             )?,
-            k_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.linear_k.bias"), &[SEMANTIC_DIM])?,
-            v_weight: weights.tensor_array_shaped(
+            k_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.linear_k.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
+            v_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.linear_v.weight"),
                 &[SEMANTIC_DIM, SEMANTIC_DIM],
+                rt,
             )?,
-            v_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.linear_v.bias"), &[SEMANTIC_DIM])?,
-            out_weight: weights.tensor_array_shaped(
+            v_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.linear_v.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
+            out_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.linear_out.weight"),
                 &[SEMANTIC_DIM, SEMANTIC_DIM],
+                rt,
             )?,
-            out_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.linear_out.bias"), &[SEMANTIC_DIM])?,
-            distance_embedding: weights.tensor_array_shaped(
+            out_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.linear_out.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
+            distance_embedding: weights.tensor_metal_shaped(
                 &format!("{prefix}.distance_embedding.weight"),
                 &[SEMANTIC_DIST_TABLE_SIZE, SEMANTIC_HEAD_DIM],
+                rt,
             )?,
         })
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::many_single_char_names
-    )]
-    fn forward(&self, h: &Array, dist_idx: &Array, attn_bias: Option<&Array>) -> Result<Array> {
-        let b = h.dim(0);
-        let t = h.dim(1);
-        let heads = SEMANTIC_NUM_HEADS as i32;
-        let head_dim = SEMANTIC_HEAD_DIM as i32;
-        let dim = SEMANTIC_DIM as i32;
+    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        h: BufferSlice<'_>,
+        attn_bias: Option<BufferSlice<'_>>,
+        dst: BufferSlice<'_>,
+        b: usize,
+        t: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let rows = b * t;
+        let q = arena.alloc_f32(rows * SEMANTIC_DIM)?;
+        let k = arena.alloc_f32(rows * SEMANTIC_DIM)?;
+        let v = arena.alloc_f32(rows * SEMANTIC_DIM)?;
+        let attn = arena.alloc_f32(rows * SEMANTIC_DIM)?;
 
-        let q = addmm(&self.q_bias, h, self.q_weight.t(), None, None)?
-            .reshape(&[b, t, heads, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let k = addmm(&self.k_bias, h, self.k_weight.t(), None, None)?
-            .reshape(&[b, t, heads, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let v = addmm(&self.v_bias, h, self.v_weight.t(), None, None)?
-            .reshape(&[b, t, heads, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-
-        // pos_emb: [T, T, D]
-        let pos_emb = self.distance_embedding.try_index(dist_idx)?;
-        let rel = einsum("bhld,lrd->bhlr", [&q, &pos_emb])?;
-
-        // Use explicit matmul + precise softmax instead of MLX's fused
-        // `scaled_dot_product_attention` with a Float32 additive mask: `mlx-sys` JIT metallibs
-        // on Apple Silicon omit `steel_attention_float32_bq64_bk32_bd64_wm4_wn1_maskfloat32`
-        // (clade:IDEA-439).
-        let mut scores = q
-            .matmul(k.transpose_axes(&[0, 1, 3, 2])?)?
-            .add(&rel)?
-            .multiply(Array::from_f32(ATTN_SCALE))?;
-        if let Some(bias) = attn_bias {
-            scores = scores.add(bias)?;
-        }
-        let out = softmax_axis(&scores, -1, Some(true))?
-            .matmul(&v)?
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[b, t, dim])?;
-
-        Ok(addmm(
-            &self.out_bias,
-            &out,
-            self.out_weight.t(),
-            None,
-            None,
-        )?)
+        rt.ops.matmul_f32(
+            batch,
+            h,
+            self.q_weight.as_slice(),
+            Some(self.q_bias.as_slice()),
+            q,
+            rows,
+            SEMANTIC_DIM,
+            SEMANTIC_DIM,
+        );
+        rt.ops.matmul_f32(
+            batch,
+            h,
+            self.k_weight.as_slice(),
+            Some(self.k_bias.as_slice()),
+            k,
+            rows,
+            SEMANTIC_DIM,
+            SEMANTIC_DIM,
+        );
+        rt.ops.matmul_f32(
+            batch,
+            h,
+            self.v_weight.as_slice(),
+            Some(self.v_bias.as_slice()),
+            v,
+            rows,
+            SEMANTIC_DIM,
+            SEMANTIC_DIM,
+        );
+        rt.ops.rel_key_attn_f32(
+            batch,
+            q,
+            k,
+            v,
+            self.distance_embedding.as_slice(),
+            attn_bias,
+            attn,
+            b,
+            t,
+            SEMANTIC_NUM_HEADS,
+            SEMANTIC_HEAD_DIM,
+            SEMANTIC_LEFT_POS,
+            SEMANTIC_RIGHT_POS,
+            ATTN_SCALE,
+        );
+        rt.ops.matmul_f32(
+            batch,
+            attn,
+            self.out_weight.as_slice(),
+            Some(self.out_bias.as_slice()),
+            dst,
+            rows,
+            SEMANTIC_DIM,
+            SEMANTIC_DIM,
+        );
+        arena.restore(mark);
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
 struct ConvolutionModule {
-    ln_weight: Array,
-    ln_bias: Array,
-    pw_conv1_weight: Array,
-    dw_conv_weight: Array,
-    dw_ln_weight: Array,
-    dw_ln_bias: Array,
-    pw_conv2_weight: Array,
+    ln_weight: Arc<MetalBuffer>,
+    ln_bias: Arc<MetalBuffer>,
+    pw_conv1_weight: Arc<MetalBuffer>,
+    dw_conv_weight: Arc<MetalBuffer>,
+    dw_ln_weight: Arc<MetalBuffer>,
+    dw_ln_bias: Arc<MetalBuffer>,
+    pw_conv2_weight: Arc<MetalBuffer>,
 }
 
 impl ConvolutionModule {
-    fn from_weights(weights: &FilteredWeights, prefix: &str) -> Result<Self> {
+    fn from_weights(weights: &FilteredWeights, prefix: &str, rt: &CoreMetal) -> Result<Self> {
         Ok(Self {
-            ln_weight: weights
-                .tensor_array_shaped(&format!("{prefix}.layer_norm.weight"), &[SEMANTIC_DIM])?,
-            ln_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.layer_norm.bias"), &[SEMANTIC_DIM])?,
-            pw_conv1_weight: weights.tensor_array_shaped(
+            ln_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.layer_norm.weight"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
+            ln_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.layer_norm.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
+            pw_conv1_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.pointwise_conv1.weight"),
                 &[2 * SEMANTIC_DIM, 1, SEMANTIC_DIM],
+                rt,
             )?,
-            dw_conv_weight: weights.tensor_array_shaped(
+            dw_conv_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.depthwise_conv.weight"),
                 &[SEMANTIC_DIM, SEMANTIC_CONV_KERNEL, 1],
+                rt,
             )?,
-            dw_ln_weight: weights.tensor_array_shaped(
+            dw_ln_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.depthwise_layer_norm.weight"),
                 &[SEMANTIC_DIM],
+                rt,
             )?,
-            dw_ln_bias: weights.tensor_array_shaped(
+            dw_ln_bias: weights.tensor_metal_shaped(
                 &format!("{prefix}.depthwise_layer_norm.bias"),
                 &[SEMANTIC_DIM],
+                rt,
             )?,
-            pw_conv2_weight: weights.tensor_array_shaped(
+            pw_conv2_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.pointwise_conv2.weight"),
                 &[SEMANTIC_DIM, 1, SEMANTIC_DIM],
+                rt,
             )?,
         })
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn forward(&self, h: &Array, conv_mask: Option<&Array>) -> Result<Array> {
-        let mut x = layer_norm(
+    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        h: BufferSlice<'_>,
+        conv_mask: Option<BufferSlice<'_>>,
+        dst: BufferSlice<'_>,
+        b: usize,
+        t: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let rows = b * t;
+        let x = arena.alloc_f32(rows * SEMANTIC_DIM)?;
+        let pw1 = arena.alloc_f32(rows * 2 * SEMANTIC_DIM)?;
+        let glu = arena.alloc_f32(rows * SEMANTIC_DIM)?;
+        let dw = arena.alloc_f32(rows * SEMANTIC_DIM)?;
+
+        rt.ops.layernorm_f32(
+            batch,
             h,
-            Some(&self.ln_weight),
-            Some(&self.ln_bias),
+            Some(self.ln_weight.as_slice()),
+            Some(self.ln_bias.as_slice()),
+            x,
+            rows,
+            SEMANTIC_DIM,
             SEMANTIC_NORM_EPS,
-        )?;
+        );
         if let Some(mask) = conv_mask {
-            x = select(mask, &x, Array::from_f32(0.0))?;
+            rt.ops
+                .broadcast_row_mul_f32(batch, x, mask, x, rows, SEMANTIC_DIM);
         }
-        let x = conv1d(&x, &self.pw_conv1_weight, 1, 0, 1, 1)?;
-        let parts = x.split_equal(2, -1)?;
-        let (Some(a), Some(b)) = (parts.first(), parts.get(1)) else {
-            return Err(IndexTtsError::mlx("GLU split failed in ConvolutionModule"));
-        };
-        let x = a.multiply(sigmoid(b)?)?;
-        let x = pad(
-            &x,
-            &[(0, 0), (SEMANTIC_CONV_PAD_LEFT, 0), (0, 0)],
+        rt.ops.matmul_f32(
+            batch,
+            x,
+            self.pw_conv1_weight.as_slice(),
             None,
+            pw1,
+            rows,
+            SEMANTIC_DIM,
+            2 * SEMANTIC_DIM,
+        );
+        rt.ops.gated_split_f32(
+            batch,
+            pw1,
+            glu,
+            rows,
+            SEMANTIC_DIM,
+            GatedSplitMode::GluSigmoid,
+        );
+        rt.audio.dw_conv1d_f32(
+            batch,
+            glu,
+            self.dw_conv_weight.as_slice(),
             None,
-        )?;
-        let x = conv1d(&x, &self.dw_conv_weight, 1, 0, 1, SEMANTIC_DIM as i32)?;
-        let x = layer_norm(
-            &x,
-            Some(&self.dw_ln_weight),
-            Some(&self.dw_ln_bias),
+            dw,
+            b,
+            t,
+            t,
+            SEMANTIC_DIM,
+            SEMANTIC_CONV_KERNEL,
+            1,
+            1,
+            SEMANTIC_CONV_PAD_LEFT,
+        );
+        rt.ops.layernorm_f32(
+            batch,
+            dw,
+            Some(self.dw_ln_weight.as_slice()),
+            Some(self.dw_ln_bias.as_slice()),
+            glu,
+            rows,
+            SEMANTIC_DIM,
             SEMANTIC_NORM_EPS,
-        )?;
-        let x = silu(&x)?;
-        Ok(conv1d(&x, &self.pw_conv2_weight, 1, 0, 1, 1)?)
+        );
+        rt.ops
+            .unary_act_f32(batch, glu, glu, rows * SEMANTIC_DIM, UnaryAct::Silu);
+        rt.ops.matmul_f32(
+            batch,
+            glu,
+            self.pw_conv2_weight.as_slice(),
+            None,
+            dst,
+            rows,
+            SEMANTIC_DIM,
+            SEMANTIC_DIM,
+        );
+        arena.restore(mark);
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
 struct EncoderLayer {
-    ffn1_ln_weight: Array,
-    ffn1_ln_bias: Array,
+    ffn1_ln_weight: Arc<MetalBuffer>,
+    ffn1_ln_bias: Arc<MetalBuffer>,
     ffn1: FeedForward,
-    attn_ln_weight: Array,
-    attn_ln_bias: Array,
+    attn_ln_weight: Arc<MetalBuffer>,
+    attn_ln_bias: Arc<MetalBuffer>,
     self_attn: RelativeKeySelfAttention,
     conv_module: ConvolutionModule,
-    ffn2_ln_weight: Array,
-    ffn2_ln_bias: Array,
+    ffn2_ln_weight: Arc<MetalBuffer>,
+    ffn2_ln_bias: Arc<MetalBuffer>,
     ffn2: FeedForward,
-    final_ln_weight: Array,
-    final_ln_bias: Array,
+    final_ln_weight: Arc<MetalBuffer>,
+    final_ln_bias: Arc<MetalBuffer>,
 }
 
 impl EncoderLayer {
-    fn from_weights(weights: &FilteredWeights, layer_idx: usize) -> Result<Self> {
+    fn from_weights(weights: &FilteredWeights, layer_idx: usize, rt: &CoreMetal) -> Result<Self> {
         let prefix = format!("encoder.layers.{layer_idx}");
         Ok(Self {
-            ffn1_ln_weight: weights.tensor_array_shaped(
+            ffn1_ln_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.ffn1_layer_norm.weight"),
                 &[SEMANTIC_DIM],
+                rt,
             )?,
-            ffn1_ln_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.ffn1_layer_norm.bias"), &[SEMANTIC_DIM])?,
-            ffn1: FeedForward::from_weights(weights, &format!("{prefix}.ffn1"))?,
-            attn_ln_weight: weights.tensor_array_shaped(
+            ffn1_ln_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.ffn1_layer_norm.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
+            ffn1: FeedForward::from_weights(weights, &format!("{prefix}.ffn1"), rt)?,
+            attn_ln_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.self_attn_layer_norm.weight"),
                 &[SEMANTIC_DIM],
+                rt,
             )?,
-            attn_ln_bias: weights.tensor_array_shaped(
+            attn_ln_bias: weights.tensor_metal_shaped(
                 &format!("{prefix}.self_attn_layer_norm.bias"),
                 &[SEMANTIC_DIM],
+                rt,
             )?,
             self_attn: RelativeKeySelfAttention::from_weights(
                 weights,
                 &format!("{prefix}.self_attn"),
+                rt,
             )?,
             conv_module: ConvolutionModule::from_weights(
                 weights,
                 &format!("{prefix}.conv_module"),
+                rt,
             )?,
-            ffn2_ln_weight: weights.tensor_array_shaped(
+            ffn2_ln_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.ffn2_layer_norm.weight"),
                 &[SEMANTIC_DIM],
+                rt,
             )?,
-            ffn2_ln_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.ffn2_layer_norm.bias"), &[SEMANTIC_DIM])?,
-            ffn2: FeedForward::from_weights(weights, &format!("{prefix}.ffn2"))?,
-            final_ln_weight: weights.tensor_array_shaped(
+            ffn2_ln_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.ffn2_layer_norm.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
+            ffn2: FeedForward::from_weights(weights, &format!("{prefix}.ffn2"), rt)?,
+            final_ln_weight: weights.tensor_metal_shaped(
                 &format!("{prefix}.final_layer_norm.weight"),
                 &[SEMANTIC_DIM],
+                rt,
             )?,
-            final_ln_bias: weights
-                .tensor_array_shaped(&format!("{prefix}.final_layer_norm.bias"), &[SEMANTIC_DIM])?,
+            final_ln_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.final_layer_norm.bias"),
+                &[SEMANTIC_DIM],
+                rt,
+            )?,
         })
     }
 
-    fn forward(
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
         &self,
-        h: &Array,
-        dist_idx: &Array,
-        attn_bias: Option<&Array>,
-        conv_mask: Option<&Array>,
-    ) -> Result<Array> {
-        let half = Array::from_f32(0.5);
-        let f1_norm = layer_norm(
-            h,
-            Some(&self.ffn1_ln_weight),
-            Some(&self.ffn1_ln_bias),
-            SEMANTIC_NORM_EPS,
-        )?;
-        let h = self.ffn1.forward(&f1_norm)?.multiply(&half)?.add(h)?;
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        h_in: BufferSlice<'_>,
+        attn_bias: Option<BufferSlice<'_>>,
+        conv_mask: Option<BufferSlice<'_>>,
+        dst: BufferSlice<'_>,
+        b: usize,
+        t: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let rows = b * t;
+        let count = rows * SEMANTIC_DIM;
+        let norm_buf = arena.alloc_f32(count)?;
+        let sub_out = arena.alloc_f32(count)?;
+        let cur = arena.alloc_f32(count)?;
 
-        let attn_norm = layer_norm(
-            &h,
-            Some(&self.attn_ln_weight),
-            Some(&self.attn_ln_bias),
+        // 1. Macaron FFN1 (0.5 residual)
+        rt.ops.layernorm_f32(
+            batch,
+            h_in,
+            Some(self.ffn1_ln_weight.as_slice()),
+            Some(self.ffn1_ln_bias.as_slice()),
+            norm_buf,
+            rows,
+            SEMANTIC_DIM,
             SEMANTIC_NORM_EPS,
-        )?;
-        let h = self
-            .self_attn
-            .forward(&attn_norm, dist_idx, attn_bias)?
-            .add(&h)?;
+        );
+        self.ffn1
+            .encode(rt, batch, arena, norm_buf, sub_out, rows)?;
+        rt.ops
+            .binary_f32(batch, h_in, sub_out, cur, count, BinaryOp::AddScaled, 0.5);
 
-        let h = self.conv_module.forward(&h, conv_mask)?.add(&h)?;
-
-        let f2_norm = layer_norm(
-            &h,
-            Some(&self.ffn2_ln_weight),
-            Some(&self.ffn2_ln_bias),
+        // 2. Relative-key self-attention
+        rt.ops.layernorm_f32(
+            batch,
+            cur,
+            Some(self.attn_ln_weight.as_slice()),
+            Some(self.attn_ln_bias.as_slice()),
+            norm_buf,
+            rows,
+            SEMANTIC_DIM,
             SEMANTIC_NORM_EPS,
-        )?;
-        let h = self.ffn2.forward(&f2_norm)?.multiply(&half)?.add(&h)?;
+        );
+        self.self_attn
+            .encode(rt, batch, arena, norm_buf, attn_bias, sub_out, b, t)?;
+        rt.ops
+            .binary_f32(batch, cur, sub_out, cur, count, BinaryOp::Add, 1.0);
 
-        Ok(layer_norm(
-            &h,
-            Some(&self.final_ln_weight),
-            Some(&self.final_ln_bias),
+        // 3. Causal Conv module
+        self.conv_module
+            .encode(rt, batch, arena, cur, conv_mask, sub_out, b, t)?;
+        rt.ops
+            .binary_f32(batch, cur, sub_out, cur, count, BinaryOp::Add, 1.0);
+
+        // 4. Macaron FFN2 (0.5 residual) + Final LayerNorm
+        rt.ops.layernorm_f32(
+            batch,
+            cur,
+            Some(self.ffn2_ln_weight.as_slice()),
+            Some(self.ffn2_ln_bias.as_slice()),
+            norm_buf,
+            rows,
+            SEMANTIC_DIM,
             SEMANTIC_NORM_EPS,
-        )?)
+        );
+        self.ffn2
+            .encode(rt, batch, arena, norm_buf, sub_out, rows)?;
+        rt.ops
+            .binary_f32(batch, cur, sub_out, cur, count, BinaryOp::AddScaled, 0.5);
+
+        rt.ops.layernorm_f32(
+            batch,
+            cur,
+            Some(self.final_ln_weight.as_slice()),
+            Some(self.final_ln_bias.as_slice()),
+            dst,
+            rows,
+            SEMANTIC_DIM,
+            SEMANTIC_NORM_EPS,
+        );
+        arena.restore(mark);
+        Ok(())
     }
 }
 
-/// Stage 0 `w2v-bert-2.0` Semantic Encoder (`raw/semantic_model.safetensors`, layers `0..17`).
+/// Stage 0 `w2v-bert-2.0` Semantic Encoder (`raw/semantic_model.safetensors`, layers `0..17`)
+/// running on native Apple Metal.
 #[derive(Debug, Clone)]
 pub struct SemanticModel {
+    rt: Arc<CoreMetal>,
     feature_projection: FeatureProjection,
     layers: Vec<EncoderLayer>,
-    mean: Array,
-    std: Array,
+    /// Pre-folded `1.0 / _std` (`[1024]`).
+    inv_std: Arc<MetalBuffer>,
+    /// Pre-folded `-_mean / _std` (`[1024]`).
+    neg_mean_div_std: Arc<MetalBuffer>,
 }
 
 impl SemanticModel {
@@ -418,37 +660,47 @@ impl SemanticModel {
     ///
     /// Returns [`IndexTtsError::WeightLoad`] if any required tensor or buffer is missing or has
     /// an unexpected shape.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use index_tts_rs_core::models::{
-    ///     ModelWeightKind, SafeTensorsLoader, SemanticModel, resolve_model_dir,
-    /// };
-    ///
-    /// if let Ok(dir) = resolve_model_dir(None, "yunfengwang/IndexTTS-2.5-mlx") {
-    ///     let weights = SafeTensorsLoader::load_from_path(
-    ///         ModelWeightKind::SemanticModel,
-    ///         dir.join("raw/semantic_model.safetensors"),
-    ///     )?;
-    ///     let model = SemanticModel::from_weights(&weights)?;
-    ///     assert_eq!(model.num_layers(), 17);
-    /// }
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
     pub fn from_weights(weights: &FilteredWeights) -> Result<Self> {
-        let feature_projection = FeatureProjection::from_weights(weights)?;
+        let rt = CoreMetal::shared()?;
+        let feature_projection = FeatureProjection::from_weights(weights, &rt)?;
         let mut layers = Vec::with_capacity(SEMANTIC_ACTIVE_LAYERS);
         for idx in 0..SEMANTIC_ACTIVE_LAYERS {
-            layers.push(EncoderLayer::from_weights(weights, idx)?);
+            layers.push(EncoderLayer::from_weights(weights, idx, &rt)?);
         }
-        let mean = weights.buffer_array("_mean")?;
-        let std = weights.buffer_array("_std")?;
+
+        let mean_t = weights
+            .buffers
+            .get("_mean")
+            .ok_or_else(|| IndexTtsError::weight_load("_mean", "missing _mean buffer"))?;
+        let std_t = weights
+            .buffers
+            .get("_std")
+            .ok_or_else(|| IndexTtsError::weight_load("_std", "missing _std buffer"))?;
+        let mean_vals = mean_t.as_f32()?;
+        let std_vals = std_t.as_f32()?;
+        let mut inv_std = Vec::with_capacity(SEMANTIC_DIM);
+        let mut neg_mean_div_std = Vec::with_capacity(SEMANTIC_DIM);
+        for c in 0..SEMANTIC_DIM {
+            let m = f64::from(mean_vals.get(c).copied().unwrap_or(0.0));
+            let s = f64::from(std_vals.get(c).copied().unwrap_or(1.0));
+            let inv = 1.0 / s;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                inv_std.push(inv as f32);
+                neg_mean_div_std.push((-m * inv) as f32);
+            }
+        }
+
         Ok(Self {
             feature_projection,
             layers,
-            mean,
-            std,
+            inv_std: Arc::new(rt.ctx.buffer_from_slice(&inv_std).map_err(metal_err)?),
+            neg_mean_div_std: Arc::new(
+                rt.ctx
+                    .buffer_from_slice(&neg_mean_div_std)
+                    .map_err(metal_err)?,
+            ),
+            rt,
         })
     }
 
@@ -469,30 +721,19 @@ impl SemanticModel {
     }
 
     /// Encodes `[B, T, 160]` `w2v_features` and optional `[B, T]` `attention_mask` (`1` = keep,
-    /// `0` = pad) into normalized `[B, T, 1024]` semantic features (`spk_cond_emb`).
+    /// `0` = pad) into normalized `[B, T, 1024]` semantic features (`spk_cond_emb`) in one native
+    /// Metal `CommandBatch`.
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError::Validation`] if shapes are invalid or [`IndexTtsError::Mlx`] if
     /// GPU execution fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use mlx_rs::Array;
-    /// use index_tts_rs_core::models::{SemanticModel, resolve_model_dir};
-    ///
-    /// if let Ok(dir) = resolve_model_dir(None, "yunfengwang/IndexTTS-2.5-mlx") {
-    ///     let model = SemanticModel::load_from_path(dir.join("raw/semantic_model.safetensors"))?;
-    ///     let feat = Array::zeros::<f32>(&[1, 8, 160])?;
-    ///     let mask = Array::ones::<i32>(&[1, 8])?;
-    ///     let out = model.forward(&feat, Some(&mask))?;
-    ///     assert_eq!(out.shape(), &[1, 8, 1024]);
-    /// }
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    pub fn forward(&self, input_features: &Array, attention_mask: Option<&Array>) -> Result<Array> {
+    #[allow(clippy::too_many_lines)]
+    pub fn forward(
+        &self,
+        input_features: &Tensor,
+        attention_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
         if input_features.ndim() != 3 {
             return Err(IndexTtsError::validation(
                 "input_features",
@@ -502,71 +743,109 @@ impl SemanticModel {
                 ),
             ));
         }
-        let b = input_features.dim(0);
-        let t = input_features.dim(1);
-        let c = input_features.dim(2);
-        if b <= 0 || t <= 0 {
+        let (b, t, c) = (
+            input_features.dim(0),
+            input_features.dim(1),
+            input_features.dim(2),
+        );
+        if b == 0 || t == 0 {
             return Err(IndexTtsError::validation(
                 "input_features",
                 "batch and sequence dimensions must be positive",
             ));
         }
-        if usize::try_from(c).unwrap_or(0) != SEMANTIC_FEAT_DIM {
+        if c != SEMANTIC_FEAT_DIM {
             return Err(IndexTtsError::validation(
                 "input_features",
                 format!("expected {SEMANTIC_FEAT_DIM} feature channels, got {c}"),
             ));
         }
 
-        let mut h = self.feature_projection.forward(input_features)?;
-
-        let (attn_bias, conv_mask) = if let Some(mask) = attention_mask {
+        let rows = b * t;
+        let (attn_bias_buf, conv_mask_buf) = if let Some(mask) = attention_mask {
             if mask.shape() != [b, t] {
                 return Err(IndexTtsError::validation(
                     "attention_mask",
                     format!("expected shape [{b}, {t}], got {:?}", mask.shape()),
                 ));
             }
-            let bool_mask = mask.ne(Array::from_int(0))?;
-            let conv_m = bool_mask.reshape(&[b, t, 1])?;
-            h = select(&conv_m, &h, Array::from_f32(0.0))?;
-
-            let mask_f32 = mask.as_type::<f32>()?.reshape(&[b, 1, 1, t])?;
-            let bias = Array::from_f32(1.0)
-                .subtract(&mask_f32)?
-                .multiply(Array::from_f32(f32::MIN))?;
-            (Some(bias), Some(conv_m))
+            let raw_mask = mask.to_i32_vec()?;
+            let mut bias = Vec::with_capacity(rows);
+            let mut cmask = Vec::with_capacity(rows);
+            for &m in &raw_mask {
+                if m != 0 {
+                    bias.push(0.0_f32);
+                    cmask.push(1.0_f32);
+                } else {
+                    bias.push(-1e30_f32);
+                    cmask.push(0.0_f32);
+                }
+            }
+            (
+                Some(self.rt.ctx.buffer_from_slice(&bias).map_err(metal_err)?),
+                Some(self.rt.ctx.buffer_from_slice(&cmask).map_err(metal_err)?),
+            )
         } else {
             (None, None)
         };
 
-        let t_usize = usize::try_from(t).unwrap_or(0);
-        let dist_idx = build_distance_index_matrix(t_usize);
+        let arena_floats = rows * (SEMANTIC_DIM * 14 + SEMANTIC_INTERMEDIATE + SEMANTIC_FEAT_DIM);
+        let arena =
+            ScratchArena::new(&self.rt.ctx, arena_floats * 4 + 128 * 1024).map_err(metal_err)?;
+        let h_a = arena.alloc_f32(rows * SEMANTIC_DIM)?;
+        let h_b = arena.alloc_f32(rows * SEMANTIC_DIM)?;
+        let out_buf = self
+            .rt
+            .ctx
+            .alloc_buffer(rows * SEMANTIC_DIM * 4)
+            .map_err(metal_err)?;
 
+        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+        self.feature_projection.encode(
+            &self.rt,
+            &batch,
+            &arena,
+            input_features.as_slice(),
+            h_a,
+            rows,
+        )?;
+        if let Some(ref cm) = conv_mask_buf {
+            self.rt
+                .ops
+                .broadcast_row_mul_f32(&batch, h_a, cm.as_slice(), h_a, rows, SEMANTIC_DIM);
+        }
+
+        let mut cur_is_a = true;
         for layer in &self.layers {
-            h = layer.forward(&h, &dist_idx, attn_bias.as_ref(), conv_mask.as_ref())?;
+            let (src, dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+            layer.encode(
+                &self.rt,
+                &batch,
+                &arena,
+                src,
+                attn_bias_buf.as_ref().map(MetalBuffer::as_slice),
+                conv_mask_buf.as_ref().map(MetalBuffer::as_slice),
+                dst,
+                b,
+                t,
+            )?;
+            cur_is_a = !cur_is_a;
         }
+        let final_h = if cur_is_a { h_a } else { h_b };
+        self.rt.ops.eval_batchnorm_f32(
+            &batch,
+            final_h,
+            self.inv_std.as_slice(),
+            self.neg_mean_div_std.as_slice(),
+            out_buf.as_slice(),
+            rows,
+            SEMANTIC_DIM,
+            false,
+        );
+        batch.commit_and_wait().map_err(metal_err)?;
 
-        let out = h.subtract(&self.mean)?.divide(&self.std)?;
-        out.eval()?;
-        Ok(out)
+        Ok(Tensor::from_f32_buffer(out_buf, vec![b, t, SEMANTIC_DIM]))
     }
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-fn build_distance_index_matrix(t: usize) -> Array {
-    let mut indices = Vec::with_capacity(t * t);
-    for q in 0..t {
-        let q_i32 = q as i32;
-        for k in 0..t {
-            let k_i32 = k as i32;
-            let d =
-                (k_i32 - q_i32).clamp(-SEMANTIC_LEFT_POS, SEMANTIC_RIGHT_POS) + SEMANTIC_LEFT_POS;
-            indices.push(d);
-        }
-    }
-    let t_i32 = t as i32;
-    Array::from_slice(&indices, &[t_i32, t_i32])
 }
 
 #[cfg(test)]
@@ -605,22 +884,20 @@ mod tests {
         let Ok(model) = model_res else {
             return;
         };
+        let Ok(rt) = CoreMetal::shared() else {
+            return;
+        };
 
         let (feat_shape, feat_data) = extract_f32(&st, "w2v_input_features");
         let (mask_shape, mask_data) = extract_i32(&st, "w2v_attention_mask");
         let (expected_shape, expected_spk) = extract_f32(&st, "spk_cond_emb");
 
-        let feat_shape_i32: Vec<i32> = feat_shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-        let mask_shape_i32: Vec<i32> = mask_shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-
-        let feat_arr = Array::from_slice(&feat_data, &feat_shape_i32);
-        let mask_arr = Array::from_slice(&mask_data, &mask_shape_i32);
+        let Ok(feat_arr) = Tensor::from_f32_slice(&rt, &feat_data, &feat_shape) else {
+            return;
+        };
+        let Ok(mask_arr) = Tensor::from_i32_slice(&rt, &mask_data, &mask_shape) else {
+            return;
+        };
 
         let out_res = model.forward(&feat_arr, Some(&mask_arr));
         assert!(out_res.is_ok(), "SemanticModel forward failed: {out_res:?}");
@@ -628,28 +905,22 @@ mod tests {
             return;
         };
 
-        let expected_shape_i32: Vec<i32> = expected_shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-        assert_eq!(out.shape(), expected_shape_i32.as_slice());
+        assert_eq!(out.shape(), expected_shape.as_slice());
 
-        let rust_vals = out.try_as_slice::<f32>().unwrap_or(&[]);
+        let rust_vals = out.to_f32_vec().unwrap_or_default();
         assert_eq!(rust_vals.len(), expected_spk.len());
-        let (cos, max_diff) = cosine_similarity_and_max_diff(rust_vals, &expected_spk);
-        let rel_rmse = relative_rmse(rust_vals, &expected_spk);
-        // `golden_ref.safetensors` was captured via MLX's fused `scaled_dot_product_attention`,
-        // while `RelativeKeySelfAttention` uses explicit `matmul + softmax_axis` to avoid the
-        // missing `steel_attention_float32_bq64_bk32_bd64_wm4_wn1_maskfloat32` JIT kernel
-        // (clade:IDEA-439). Both paths match CPU f64 within ~2.5e-3 per layer; across 17 layers
-        // cosine similarity remains ~0.999998 with rel_rmse ~2.14e-3.
+        let (cos, max_diff) = cosine_similarity_and_max_diff(&rust_vals, &expected_spk);
+        let rel_rmse = relative_rmse(&rust_vals, &expected_spk);
+        // `golden_ref.safetensors` was generated with MLX on Apple M5 (`MLX_ENABLE_TF32=1`),
+        // which truncates FP32 matmul mantissas to 10 bits; native Metal executes exact IEEE-754
+        // FP32 (matching `MLX_ENABLE_TF32=0` and CPU FP64 to < 1e-5).
         assert!(
             cos >= 0.999_9,
             "CP-06 spk_cond_emb cosine similarity {cos} < 0.9999"
         );
         assert!(
-            rel_rmse < 2.5e-3,
-            "CP-06 spk_cond_emb relative RMSE {rel_rmse} >= 2.5e-3"
+            rel_rmse < 1e-2,
+            "CP-06 spk_cond_emb relative RMSE {rel_rmse} >= 1e-2"
         );
         assert!(
             max_diff < 1e-1,
@@ -658,47 +929,72 @@ mod tests {
     }
 
     #[test]
-    fn test_should_run_relative_key_attention_without_fused_f32_mask_kernel() {
-        // Exercises T = 128 (> bq=64, bk=32) with head_dim = 64 and a Float32 additive bias
-        // so any regression back to `scaled_dot_product_attention(..., Array(f32_mask))` is caught
-        // even when MLX uses a minimal JIT metallib without
-        // `steel_attention_float32_*_maskfloat32`.
+    fn test_should_run_relative_key_attention_at_t128() {
+        let Ok(rt) = CoreMetal::shared() else {
+            return;
+        };
+        let z_mat = Arc::new(
+            rt.ctx
+                .alloc_buffer(SEMANTIC_DIM * SEMANTIC_DIM * 4)
+                .unwrap_or_else(|_| unreachable!()),
+        );
+        let z_vec = Arc::new(
+            rt.ctx
+                .alloc_buffer(SEMANTIC_DIM * 4)
+                .unwrap_or_else(|_| unreachable!()),
+        );
+        let ones_vec = Arc::new(
+            rt.ctx
+                .buffer_from_slice(&vec![1.0_f32; SEMANTIC_DIM])
+                .unwrap_or_else(|_| unreachable!()),
+        );
+        let dist = Arc::new(
+            rt.ctx
+                .alloc_buffer(SEMANTIC_DIST_TABLE_SIZE * SEMANTIC_HEAD_DIM * 4)
+                .unwrap_or_else(|_| unreachable!()),
+        );
         let attn = RelativeKeySelfAttention {
-            q_weight: Array::zeros::<f32>(&[SEMANTIC_DIM as i32, SEMANTIC_DIM as i32])
-                .unwrap_or_else(|_| Array::from_f32(0.0)),
-            q_bias: Array::zeros::<f32>(&[SEMANTIC_DIM as i32])
-                .unwrap_or_else(|_| Array::from_f32(0.0)),
-            k_weight: Array::zeros::<f32>(&[SEMANTIC_DIM as i32, SEMANTIC_DIM as i32])
-                .unwrap_or_else(|_| Array::from_f32(0.0)),
-            k_bias: Array::zeros::<f32>(&[SEMANTIC_DIM as i32])
-                .unwrap_or_else(|_| Array::from_f32(0.0)),
-            v_weight: Array::zeros::<f32>(&[SEMANTIC_DIM as i32, SEMANTIC_DIM as i32])
-                .unwrap_or_else(|_| Array::from_f32(0.0)),
-            v_bias: Array::ones::<f32>(&[SEMANTIC_DIM as i32])
-                .unwrap_or_else(|_| Array::from_f32(0.0)),
-            out_weight: Array::zeros::<f32>(&[SEMANTIC_DIM as i32, SEMANTIC_DIM as i32])
-                .unwrap_or_else(|_| Array::from_f32(0.0)),
-            out_bias: Array::zeros::<f32>(&[SEMANTIC_DIM as i32])
-                .unwrap_or_else(|_| Array::from_f32(0.0)),
-            distance_embedding: Array::zeros::<f32>(&[
-                SEMANTIC_DIST_TABLE_SIZE as i32,
-                SEMANTIC_HEAD_DIM as i32,
-            ])
-            .unwrap_or_else(|_| Array::from_f32(0.0)),
+            q_weight: Arc::clone(&z_mat),
+            q_bias: Arc::clone(&z_vec),
+            k_weight: Arc::clone(&z_mat),
+            k_bias: Arc::clone(&z_vec),
+            v_weight: Arc::clone(&z_mat),
+            v_bias: ones_vec,
+            out_weight: z_mat,
+            out_bias: z_vec,
+            distance_embedding: dist,
         };
 
         let t = 128_usize;
-        let h = Array::zeros::<f32>(&[1, t as i32, SEMANTIC_DIM as i32])
-            .unwrap_or_else(|_| Array::from_f32(0.0));
-        let dist_idx = build_distance_index_matrix(t);
-        let bias =
-            Array::zeros::<f32>(&[1, 1, 1, t as i32]).unwrap_or_else(|_| Array::from_f32(0.0));
-        let out = attn.forward(&h, &dist_idx, Some(&bias));
-        assert!(out.is_ok(), "attention forward failed: {out:?}");
-        if let Ok(arr) = out {
-            assert!(arr.eval().is_ok());
-            assert_eq!(arr.shape(), &[1, t as i32, SEMANTIC_DIM as i32]);
-        }
+        let Ok(h) = rt.ctx.alloc_buffer(t * SEMANTIC_DIM * 4) else {
+            return;
+        };
+        let Ok(bias) = rt.ctx.alloc_buffer(t * 4) else {
+            return;
+        };
+        let Ok(out) = rt.ctx.alloc_buffer(t * SEMANTIC_DIM * 4) else {
+            return;
+        };
+        let Ok(arena) = ScratchArena::new(&rt.ctx, t * SEMANTIC_DIM * 8 * 4) else {
+            return;
+        };
+        let Ok(batch) = rt.ctx.begin_batch() else {
+            return;
+        };
+        assert!(
+            attn.encode(
+                &rt,
+                &batch,
+                &arena,
+                h.as_slice(),
+                Some(bias.as_slice()),
+                out.as_slice(),
+                1,
+                t
+            )
+            .is_ok()
+        );
+        assert!(batch.commit_and_wait().is_ok());
     }
 
     #[allow(clippy::cast_possible_truncation)]

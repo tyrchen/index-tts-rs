@@ -1,14 +1,17 @@
 //! Vocos `ConvNeXt` block (depthwise `Conv1d(k=7)` → `LayerNorm` → pointwise MLP with GELU →
-//! layer scale → residual), shared by the semantic codec decoder and the bandwidth extender.
+//! layer scale → residual), shared by the semantic codec and the bandwidth extender.
 
-use mlx_rs::{
-    Array,
-    fast::layer_norm,
-    nn::gelu,
-    ops::{addmm, conv1d},
+use std::sync::Arc;
+
+use index_tts_metal_runtime::{
+    BufferSlice, CommandBatch, MetalBuffer, ScratchArena,
+    ops::{BinaryOp, UnaryAct},
 };
 
-use crate::{error::Result, models::FilteredWeights};
+use crate::{
+    error::Result,
+    models::{CoreMetal, FilteredWeights},
+};
 
 /// Depthwise convolution kernel size (`7`).
 const KERNEL: usize = 7;
@@ -17,35 +20,38 @@ const PADDING: i32 = 3;
 /// `LayerNorm` epsilon (`1e-6`).
 const NORM_EPS: f32 = 1e-6;
 
-/// One `ConvNeXt` block operating on `[B, T, dim]` (MLX channels-last) activations.
+/// One `ConvNeXt` block operating on `[B, T, dim]` (channels-last) activations on native Metal.
 #[derive(Debug, Clone)]
 pub(crate) struct ConvNeXtBlock {
-    dim: i32,
-    dwconv_weight: Array,
-    dwconv_bias: Array,
-    norm_weight: Array,
-    norm_bias: Array,
-    pwconv1_weight: Array,
-    pwconv1_bias: Array,
-    pwconv2_weight: Array,
-    pwconv2_bias: Array,
-    gamma: Array,
+    dim: usize,
+    intermediate: usize,
+    dwconv_weight: Arc<MetalBuffer>,
+    dwconv_bias: Arc<MetalBuffer>,
+    norm_weight: Arc<MetalBuffer>,
+    norm_bias: Arc<MetalBuffer>,
+    pwconv1_weight: Arc<MetalBuffer>,
+    pwconv1_bias: Arc<MetalBuffer>,
+    pwconv2_weight: Arc<MetalBuffer>,
+    pwconv2_bias: Arc<MetalBuffer>,
+    gamma: Arc<MetalBuffer>,
 }
 
 impl ConvNeXtBlock {
     /// Loads `{prefix}.{dwconv,norm,pwconv1,pwconv2,gamma}` with the depthwise weight already in
-    /// MLX `[dim, 7, 1]` layout.
+    /// `[dim, 7, 1]` layout.
     pub(crate) fn from_weights(
         weights: &FilteredWeights,
         prefix: &str,
         dim: usize,
         intermediate: usize,
+        rt: &CoreMetal,
     ) -> Result<Self> {
         let tensor = |name: &str, shape: &[usize]| {
-            weights.tensor_array_shaped(&format!("{prefix}.{name}"), shape)
+            weights.tensor_metal_shaped(&format!("{prefix}.{name}"), shape, rt)
         };
         Ok(Self {
-            dim: i32::try_from(dim).unwrap_or(i32::MAX),
+            dim,
+            intermediate,
             dwconv_weight: tensor("dwconv.weight", &[dim, KERNEL, 1])?,
             dwconv_bias: tensor("dwconv.bias", &[dim])?,
             norm_weight: tensor("norm.weight", &[dim])?,
@@ -58,12 +64,82 @@ impl ConvNeXtBlock {
         })
     }
 
-    pub(crate) fn forward(&self, x: &Array) -> Result<Array> {
-        let h = conv1d(x, &self.dwconv_weight, 1, PADDING, 1, self.dim)?.add(&self.dwconv_bias)?;
-        let h = layer_norm(&h, Some(&self.norm_weight), Some(&self.norm_bias), NORM_EPS)?;
-        let h = addmm(&self.pwconv1_bias, &h, self.pwconv1_weight.t(), None, None)?;
-        let h = gelu(&h)?;
-        let h = addmm(&self.pwconv2_bias, &h, self.pwconv2_weight.t(), None, None)?;
-        Ok(x.add(&self.gamma.multiply(&h)?)?)
+    /// Encodes `ConvNeXtBlock(x)` into `batch` using temporary slices from `arena`, writing the
+    /// residual output to `dst` (`[b, t, dim]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        b: usize,
+        t: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let rows = b * t;
+        let h_a = arena.alloc_f32(rows * self.dim)?;
+        let h_b = arena.alloc_f32(rows * self.dim)?;
+        let h_mid = arena.alloc_f32(rows * self.intermediate)?;
+
+        rt.audio.dw_conv1d_f32(
+            batch,
+            x,
+            self.dwconv_weight.as_slice(),
+            Some(self.dwconv_bias.as_slice()),
+            h_a,
+            b,
+            t,
+            t,
+            self.dim,
+            KERNEL,
+            1,
+            1,
+            PADDING,
+        );
+        rt.ops.layernorm_f32(
+            batch,
+            h_a,
+            Some(self.norm_weight.as_slice()),
+            Some(self.norm_bias.as_slice()),
+            h_b,
+            rows,
+            self.dim,
+            NORM_EPS,
+        );
+        rt.ops.matmul_f32(
+            batch,
+            h_b,
+            self.pwconv1_weight.as_slice(),
+            Some(self.pwconv1_bias.as_slice()),
+            h_mid,
+            rows,
+            self.dim,
+            self.intermediate,
+        );
+        rt.ops.unary_act_f32(
+            batch,
+            h_mid,
+            h_mid,
+            rows * self.intermediate,
+            UnaryAct::GeluExact,
+        );
+        rt.ops.matmul_f32(
+            batch,
+            h_mid,
+            self.pwconv2_weight.as_slice(),
+            Some(self.pwconv2_bias.as_slice()),
+            h_a,
+            rows,
+            self.intermediate,
+            self.dim,
+        );
+        rt.ops
+            .broadcast_col_f32(batch, h_a, self.gamma.as_slice(), h_b, rows, self.dim, true);
+        rt.ops
+            .binary_f32(batch, x, h_b, dst, rows * self.dim, BinaryOp::Add, 1.0);
+        arena.restore(mark);
+        Ok(())
     }
 }

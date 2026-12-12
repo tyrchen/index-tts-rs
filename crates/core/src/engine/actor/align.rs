@@ -6,7 +6,6 @@
 
 use std::{borrow::Cow, time::Instant};
 
-use mlx_rs::Array;
 use tracing::info;
 
 use crate::{
@@ -20,7 +19,7 @@ use crate::{
     engine::actor::MlxWorkerState,
     error::{IndexTtsError, Result},
     frontend::{PreparedSegment, PreparedText},
-    models::{DEFAULT_KV_MAX_SEQ, SemanticEncoder},
+    models::{CoreMetal, DEFAULT_KV_MAX_SEQ, SemanticEncoder, Tensor},
     voice::{CONDS_DIM, CONDS_FRAMES},
 };
 
@@ -53,7 +52,6 @@ impl MlxWorkerState {
             return Err(IndexTtsError::actor("alignment encoders unavailable"));
         };
         let (features, frames) = extractor.semantic_features(&audio_16k)?;
-        features.eval()?;
         let features_ms = ms(t_features);
 
         let t_encode = Instant::now();
@@ -74,7 +72,8 @@ impl MlxWorkerState {
                 .clone(),
         };
         drop(features);
-        let conds = Array::from_slice(&conds, &[1, CONDS_FRAMES as i32, CONDS_DIM as i32]);
+        let rt = CoreMetal::shared()?;
+        let conds = Tensor::from_f32_slice(&rt, &conds, &[1, CONDS_FRAMES, CONDS_DIM])?;
         let condition_ms = ms(t_condition);
 
         let t_attention = Instant::now();
@@ -124,7 +123,7 @@ impl MlxWorkerState {
     fn replay_codes(
         &mut self,
         segment: &PreparedSegment,
-        conds: &Array,
+        conds: &Tensor,
         lang_id: i32,
         codes: &[i32],
     ) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -142,7 +141,6 @@ impl MlxWorkerState {
             codes,
             &mut self.kv_cache,
         )?;
-        let _ = mlx_rs::memory::clear_cache();
         let gain = forced
             .log_probs
             .iter()

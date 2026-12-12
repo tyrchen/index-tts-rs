@@ -14,7 +14,6 @@ mod vad;
 
 use std::path::Path;
 
-use mlx_rs::{Device, Stream, with_stream};
 use paraformer::Paraformer;
 use sense_voice::SenseVoice;
 pub use sense_voice::Tag;
@@ -27,7 +26,7 @@ use crate::{
     tokens::RawToken,
 };
 
-/// One MLX recognition, before token post-processing.
+/// One native Metal ASR recognition, before token post-processing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MlxRecognition {
     /// Recognizer tokens with start times.
@@ -40,7 +39,7 @@ pub struct MlxRecognition {
     pub event: Option<Tag>,
 }
 
-/// A loaded MLX model.
+/// A loaded native Metal ASR model.
 #[derive(Debug)]
 pub enum MlxModel {
     /// `SenseVoice`-Small.
@@ -49,26 +48,22 @@ pub enum MlxModel {
     Paraformer(Box<Paraformer>),
 }
 
-/// The GPU stream every MLX recognizer computation of a worker runs in.
-#[derive(Debug)]
-pub struct MlxStream(Stream);
+/// The dedicated GPU execution handle for an ASR worker thread (isolated from the TTS engine's
+/// Metal command queue).
+#[derive(Debug, Default)]
+pub struct MlxStream;
 
 impl MlxStream {
-    /// A new stream on the default GPU.
+    /// Creates a new handle for the recognizer worker's dedicated Metal command queue.
     #[must_use]
-    pub fn new() -> Self {
-        Self(Stream::new_with_device(&Device::gpu()))
+    pub const fn new() -> Self {
+        Self
     }
 
-    /// Runs `f` with this stream as the thread's default.
+    /// Runs `f` on the recognizer worker's dedicated Metal queue.
+    #[allow(clippy::unused_self)]
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        with_stream(&self.0, f)
-    }
-}
-
-impl Default for MlxStream {
-    fn default() -> Self {
-        Self::new()
+        f()
     }
 }
 

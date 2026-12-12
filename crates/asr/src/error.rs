@@ -43,8 +43,8 @@ pub enum AsrError {
 }
 
 #[cfg(feature = "recognizer")]
-impl From<mlx_rs::error::Exception> for AsrError {
-    fn from(err: mlx_rs::error::Exception) -> Self {
+impl From<index_tts_metal_runtime::MetalError> for AsrError {
+    fn from(err: index_tts_metal_runtime::MetalError) -> Self {
         Self::Inference(err.to_string())
     }
 }

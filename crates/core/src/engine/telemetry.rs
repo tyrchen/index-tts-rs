@@ -10,8 +10,9 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use mlx_rs::memory::{active_memory, peak_memory};
 use serde::{Deserialize, Serialize};
+
+use crate::models::CoreMetal;
 
 /// Progress reported while [`IndexTtsEngine`](crate::engine::IndexTtsEngine) loads its models.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -50,9 +51,9 @@ pub type StartupObserver = Box<dyn Fn(&StartupEvent) + Send>;
 pub struct TelemetrySnapshot {
     /// Whether the Stage 0 voice extraction encoders are currently resident.
     pub voice_extractor_loaded: bool,
-    /// MLX allocator bytes in active use after the last completed command.
+    /// Metal GPU allocator bytes in active use after the last completed command.
     pub active_memory_bytes: u64,
-    /// MLX allocator peak bytes since engine start.
+    /// Metal GPU allocator peak bytes observed since engine start.
     pub peak_memory_bytes: u64,
 }
 
@@ -69,15 +70,13 @@ impl EngineTelemetry {
         self.voice_extractor_loaded.store(loaded, Ordering::Relaxed);
     }
 
-    /// Samples the MLX allocator. Must be called from the worker thread between commands.
+    /// Samples the Apple Metal GPU allocator. Must be called from the worker thread between
+    /// commands.
     pub(crate) fn publish_memory(&self) {
-        if let Ok(active) = active_memory() {
-            self.active_memory_bytes
-                .store(u64::try_from(active).unwrap_or(u64::MAX), Ordering::Relaxed);
-        }
-        if let Ok(peak) = peak_memory() {
-            self.peak_memory_bytes
-                .store(u64::try_from(peak).unwrap_or(u64::MAX), Ordering::Relaxed);
+        if let Ok(rt) = CoreMetal::shared() {
+            let active = u64::try_from(rt.current_allocated_bytes()).unwrap_or(u64::MAX);
+            self.active_memory_bytes.store(active, Ordering::Relaxed);
+            self.peak_memory_bytes.fetch_max(active, Ordering::Relaxed);
         }
     }
 

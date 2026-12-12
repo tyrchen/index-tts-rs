@@ -1,27 +1,21 @@
 //! Dedicated OS-thread `MlxWorkerActor` and thread-safe [`IndexTtsEngine`] handle.
 //!
-//! Because Apple Silicon Metal command buffers and `mlx_rs::Array` operations are bound to thread
-//! stream contexts and do not implement `Send`/`Sync`, the worker actor owns all MLX model
-//! weights on a dedicated worker thread and communicates with callers over bounded `flume`
-//! channels.
+//! The worker actor owns all Apple Metal model weights and mutable KV-cache state on a dedicated
+//! background OS thread and communicates with callers over bounded `flume` channels.
 
 use std::{
     borrow::Cow,
+    f32::consts::TAU,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use flume::{Receiver, Sender};
-use mlx_rs::{
-    Array,
-    ops::concatenate,
-    random::{key, normal},
-};
 use tracing::{debug, info};
 
 mod align;
@@ -40,10 +34,10 @@ use crate::{
     error::{IndexTtsError, Result},
     frontend::{Frontend, PreparedSegment},
     models::{
-        BandwidthExtender, BigVgan, CFM_IN_CHANNELS, CfmDit, CodePrompt, DEFAULT_KV_MAX_SEQ,
-        GPT_TEXT_POS_LEN, Gpt, KvCache, LengthRegulator, SamplerRng, SemanticCodec,
-        SemanticEncoder, SpkProjWeights, generate_codes, generate_codes_after,
-        resolve_hifi_weights, resolve_model_dir,
+        BandwidthExtender, BigVgan, CFM_IN_CHANNELS, CfmDit, CodePrompt, CoreMetal,
+        DEFAULT_KV_MAX_SEQ, GPT_TEXT_POS_LEN, Gpt, KvCache, LengthRegulator, SamplerRng,
+        SemanticCodec, SemanticEncoder, SpkProjWeights, Tensor, generate_codes,
+        generate_codes_after, resolve_hifi_weights, resolve_model_dir,
     },
     voice::{
         CONDS_DIM, CONDS_FRAMES, EmoMatrix, PROMPT_CONDITION_DIM, REF_MEL_BINS, STYLE_DIM,
@@ -142,7 +136,6 @@ impl MlxWorkerState {
         observer: &dyn Fn(&StartupEvent),
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let _ = mlx_rs::memory::set_cache_limit(128 * 1024 * 1024);
         let frontend = load_component(observer, "frontend", || {
             Frontend::from_model_dir(
                 &model_dir,
@@ -173,7 +166,6 @@ impl MlxWorkerState {
                 EmoMatrix::load_or_embedded(Some(&model_dir))?,
             ))
         })?;
-        let _ = mlx_rs::memory::clear_cache();
         telemetry.publish_memory();
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -438,15 +430,17 @@ impl MlxWorkerState {
             )?),
             _ => Cow::Borrowed(spk.conds.as_slice()),
         };
-        let p = spk.prompt_frames.get() as i32;
+        let rt = CoreMetal::shared()?;
+        let p = spk.prompt_frames.get();
         Ok(SpeakerArrays {
-            conds: Array::from_slice(&conds, &[1, CONDS_FRAMES as i32, CONDS_DIM as i32]),
-            prompt_cond: Array::from_slice(
+            conds: Tensor::from_f32_slice(&rt, &conds, &[1, CONDS_FRAMES, CONDS_DIM])?,
+            prompt_cond: Tensor::from_f32_slice(
+                &rt,
                 &spk.prompt_condition,
-                &[1, p, PROMPT_CONDITION_DIM as i32],
-            ),
-            ref_mel: Array::from_slice(&spk.ref_mel, &[1, REF_MEL_BINS as i32, p]),
-            style: Array::from_slice(&spk.style, &[1, STYLE_DIM as i32]),
+                &[1, p, PROMPT_CONDITION_DIM],
+            )?,
+            ref_mel: Tensor::from_f32_slice(&rt, &spk.ref_mel, &[1, REF_MEL_BINS, p])?,
+            style: Tensor::from_f32_slice(&rt, &spk.style, &[1, STYLE_DIM])?,
         })
     }
 
@@ -529,9 +523,8 @@ impl MlxWorkerState {
 
         // Stage 3: BigVGAN neural vocoder
         let t_voc = Instant::now();
-        let wav = self.bigvgan.forward(&mel)?.try_as_slice::<f32>()?.to_vec();
+        let wav = self.bigvgan.synthesize_1d(&mel)?;
         drop(mel);
-        let _ = mlx_rs::memory::clear_cache();
         let native_pcm = f32_to_pcm_i16(&wav);
         let bigvgan_ms = t_voc.elapsed().as_secs_f64() * 1000.0;
 
@@ -599,34 +592,36 @@ impl MlxWorkerState {
         u: &Utterance<'_>,
         seg_idx: usize,
         codes: &[i32],
-    ) -> Result<(Array, S2MelTimings)> {
+    ) -> Result<(Tensor, S2MelTimings)> {
+        let rt = CoreMetal::shared()?;
         let req = u.req;
         let t_codec = Instant::now();
-        let codes_arr = Array::from_slice(codes, &[1, codes.len() as i32]);
+        let codes_arr = Tensor::from_i32_slice(&rt, codes, &[1, codes.len()])?;
         let s_infer = self.codec.decode(&codes_arr)?;
         let codec_ms = t_codec.elapsed().as_secs_f64() * 1000.0;
 
         let t_reg = Instant::now();
-        let s_len = usize::try_from(s_infer.dim(1)).unwrap_or(1);
+        let s_len = s_infer.dim(1).max(1);
         let duration_factor = f64::from(req.cfm.duration_factor.get());
         let target_len = ((s_len as f64) * MEL_TO_CODEC_RATIO * duration_factor).floor() as usize;
         let cond = self.regulator.forward(&s_infer, target_len.max(1))?;
-        let cat_condition = concatenate(&[u.prompt_cond, &cond], 1)?;
-        cat_condition.eval()?;
+        let prompt_len = u.prompt_cond.dim(1);
+        let cond_len = cond.dim(1);
+        let cond_dim = cond.dim(2);
+        let total_len = prompt_len + cond_len;
+        let mut cat_data = Vec::with_capacity(total_len * cond_dim);
+        cat_data.extend_from_slice(u.prompt_cond.as_f32_slice()?);
+        cat_data.extend_from_slice(cond.as_f32_slice()?);
+        let cat_condition = Tensor::from_f32_slice(&rt, &cat_data, &[1, total_len, cond_dim])?;
         let regulator_ms = t_reg.elapsed().as_secs_f64() * 1000.0;
 
         let t_cfm = Instant::now();
-        let noise_key = req
-            .sampling
-            .seed
-            .map(|seed| key(seed.wrapping_add(seg_idx as u64)))
-            .transpose()?;
-        let noise_z = normal::<f32>(
-            &[1, CFM_IN_CHANNELS as i32, cat_condition.dim(1)],
-            None,
-            None,
-            noise_key.as_ref(),
-        )?;
+        let noise_seed = req.sampling.seed.map_or_else(
+            || next_ephemeral_noise_seed(seg_idx as u64),
+            |seed| seed.wrapping_add(seg_idx as u64) ^ 0xA5A5_5A5A_1234_5678,
+        );
+        let noise_data = sample_standard_normal(CFM_IN_CHANNELS * total_len, noise_seed);
+        let noise_z = Tensor::from_f32_slice(&rt, &noise_data, &[1, CFM_IN_CHANNELS, total_len])?;
         let mel = self.cfm.solve_euler(
             &cat_condition,
             u.ref_mel,
@@ -692,19 +687,47 @@ struct Utterance<'a> {
     req: &'a SynthesisRequest,
     text_map: &'a TextMap,
     lang_id: i32,
-    conds: &'a Array,
-    prompt_cond: &'a Array,
-    ref_mel: &'a Array,
-    style: &'a Array,
+    conds: &'a Tensor,
+    prompt_cond: &'a Tensor,
+    ref_mel: &'a Tensor,
+    style: &'a Tensor,
     total_segments: usize,
 }
 
 /// Speaker conditioning tensors of one request.
 struct SpeakerArrays {
-    conds: Array,
-    prompt_cond: Array,
-    ref_mel: Array,
-    style: Array,
+    conds: Tensor,
+    prompt_cond: Tensor,
+    ref_mel: Tensor,
+    style: Tensor,
+}
+
+/// Non-repeating seed used for CFM initial Gaussian noise when the caller did not pin one.
+#[allow(clippy::cast_possible_truncation)]
+fn next_ephemeral_noise_seed(seg_idx: u64) -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u64, |d| d.as_nanos() as u64);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seg_idx.rotate_left(17)
+}
+
+/// Generates `len` i.i.d. `N(0, 1)` samples using Box-Muller over [`SamplerRng`].
+fn sample_standard_normal(len: usize, seed: u64) -> Vec<f32> {
+    let mut rng = SamplerRng::new(seed);
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let u1 = rng.next_f32().max(1e-7);
+        let u2 = rng.next_f32();
+        let r = (-2.0_f32 * u1.ln()).sqrt();
+        let theta = TAU * u2;
+        out.push(r * theta.cos());
+        if out.len() < len {
+            out.push(r * theta.sin());
+        }
+    }
+    out
 }
 
 /// Work done before the first segment, attributed to it (milliseconds).
@@ -847,7 +870,6 @@ impl MlxWorkerState {
             EngineCommand::EvictVoiceExtractor { reply_tx } => {
                 let had_extractor = self.voice_extractor.take().is_some();
                 self.telemetry.set_voice_extractor_loaded(false);
-                let _ = mlx_rs::memory::clear_cache();
                 let _ = reply_tx.send(Ok(had_extractor));
             }
             EngineCommand::Shutdown { reply_tx } => {
@@ -1680,13 +1702,9 @@ mod tests {
         // in the generated codes' semantic neighbourhood, frame by frame.
         let n = reencoded.len().min(codes.len());
         let decode = |c: &[i32]| -> Option<Vec<Vec<f32>>> {
-            let arr = Array::from_slice(c.get(..n)?, &[1, i32::try_from(n).ok()?]);
-            let values = codec
-                .decode(&arr)
-                .ok()?
-                .try_as_slice::<f32>()
-                .ok()?
-                .to_vec();
+            let rt = CoreMetal::shared().ok()?;
+            let arr = Tensor::from_i32_slice(&rt, c.get(..n)?, &[1, n]).ok()?;
+            let values = codec.decode(&arr).ok()?.to_f32_vec().ok()?;
             Some(values.chunks(1_024).map(<[f32]>::to_vec).collect())
         };
         let (Some(generated), Some(recovered)) = (decode(codes), decode(&reencoded)) else {

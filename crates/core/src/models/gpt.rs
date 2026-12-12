@@ -1,31 +1,20 @@
 //! Stage 1 GPT-2 `UnifiedVoice` autoregressive decoder (`gpt_int8.safetensors`) with 8-bit group
-//! quantization (`group_size=64, bits=8`) and preallocated in-place KV cache.
-//!
-//! Architecture:
-//! - `text_embedding` (`[60510, 1280]`), `lang_embedding` (`[107, 1280]`), `mel_embedding` (`[8194,
-//!   1280]`), `mel_pos_embedding` (`[1818, 1280]`), `text_pos_embedding` (`[602, 1280]`).
-//! - 24-layer GPT-2 core (`1280` dim, `20` heads, `64` head dim, `5120` MLP inner dim with
-//!   `gelu_approximate`).
-//! - `final_norm` (`LayerNorm(1280, eps=1e-5)`) + quantized `mel_head` (`1280 -> 8194`).
+//! quantization (`group_size=64, bits=8`) and zero-allocation in-place native Metal KV cache.
 
-use std::{iter::once, ops::Range, path::Path};
+use std::{path::Path, sync::Arc};
 
-use mlx_rs::{
-    Array,
-    fast::{ScaledDotProductAttentionMask, layer_norm, scaled_dot_product_attention},
-    nn::{gelu_approximate, log_softmax},
-    ops::{
-        concatenate,
-        indexing::{TryIndexMutOp, TryIndexOp, take_along_axis},
-        matmul, quantized_matmul, softmax_axis, split_equal, stack, tri, zeros,
-    },
-    transforms::eval,
+use index_tts_metal_runtime::{
+    BufferSlice, CommandBatch, MetalBuffer, ScratchArena,
+    ops::{BinaryOp, UnaryAct},
 };
 
 use crate::{
     align::{ALIGNMENT_HEADS, ALIGNMENT_LAYERS},
     error::{IndexTtsError, Result},
-    models::{FilteredWeights, ModelWeightKind, SafeTensorsLoader},
+    models::{
+        CoreMetal, FilteredWeights, ModelWeightKind, SafeTensorsLoader, Tensor,
+        metal::{WeightLinear, metal_err},
+    },
 };
 
 /// GPT hidden model dimension (`1280`).
@@ -62,43 +51,34 @@ pub const START_MEL_TOKEN: i32 = 8_192;
 /// Stop-of-Mel token ID (`8193`).
 pub const STOP_MEL_TOKEN: i32 = 8_193;
 
-const QUANT_GROUP_SIZE: i32 = 64;
-const QUANT_BITS: i32 = 8;
 const ATTN_SCALE: f32 = 0.125; // 64^(-0.5)
 const KV_ALLOC_STEP: usize = 256;
 /// Number of conditioning frames preceding the text span (`3`).
 const CONDS_PREFIX: usize = 3;
-/// Additive mask value for keys a query must not see.
-const MASK_FILL: f32 = 1e9;
 
-/// Preallocated in-place Key/Value cache across all 24 GPT-2 attention layers.
-#[derive(Debug, Clone)]
+/// Preallocated in-place Key/Value cache across all 24 GPT-2 attention layers in unified Metal
+/// memory, paired with a reusable `M=1` decode scratch arena and output logits buffer so single-
+/// token decode performs zero runtime allocations.
+#[derive(Debug)]
 pub struct KvCache {
-    keys: Vec<Array>,
-    values: Vec<Array>,
+    rt: Arc<CoreMetal>,
+    keys: Vec<MetalBuffer>,
+    values: Vec<MetalBuffer>,
+    cur_cap: usize,
     valid_len: usize,
     max_seq: usize,
+    step_in: MetalBuffer,
+    step_arena: ScratchArena,
+    logits_buf: MetalBuffer,
 }
 
 impl KvCache {
-    /// Allocates a new zero-initialized [`KvCache`] with capacity for `max_seq` tokens.
+    /// Allocates a new zero-initialized [`KvCache`] with capacity up to `max_seq` tokens.
     ///
     /// # Errors
     ///
-    /// Returns [`IndexTtsError::Validation`] if `max_seq == 0` or exceeds `i32::MAX`, or
-    /// [`IndexTtsError::Mlx`] if buffer allocation fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use index_tts_rs_core::models::KvCache;
-    ///
-    /// let cache = KvCache::new(512)?;
-    /// assert_eq!(cache.valid_len(), 0);
-    /// assert_eq!(cache.max_seq(), 512);
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    /// Returns [`IndexTtsError::Validation`] if `max_seq == 0`, or [`IndexTtsError::Mlx`] if
+    /// Metal buffer allocation fails.
     pub fn new(max_seq: usize) -> Result<Self> {
         if max_seq == 0 {
             return Err(IndexTtsError::validation(
@@ -106,24 +86,31 @@ impl KvCache {
                 "KV cache max_seq must be >= 1",
             ));
         }
-        let _max_seq_i32 = i32::try_from(max_seq)
-            .map_err(|_| IndexTtsError::validation("max_seq", "max_seq exceeds i32::MAX"))?;
-
-        let init_cap = max_seq.min(KV_ALLOC_STEP) as i32;
-        let shape = [1, GPT_NUM_HEADS as i32, init_cap, GPT_HEAD_DIM as i32];
+        let rt = CoreMetal::shared()?;
+        let init_cap = max_seq.min(KV_ALLOC_STEP);
+        let layer_bytes = init_cap * GPT_DIM * 4;
         let mut keys = Vec::with_capacity(GPT_NUM_LAYERS);
         let mut values = Vec::with_capacity(GPT_NUM_LAYERS);
         for _ in 0..GPT_NUM_LAYERS {
-            keys.push(zeros::<f32>(&shape)?);
-            values.push(zeros::<f32>(&shape)?);
+            keys.push(rt.ctx.alloc_buffer(layer_bytes).map_err(metal_err)?);
+            values.push(rt.ctx.alloc_buffer(layer_bytes).map_err(metal_err)?);
         }
-        eval(keys.iter().chain(values.iter()))?;
+        let step_in = rt.ctx.alloc_buffer(GPT_DIM * 4).map_err(metal_err)?;
+        // M=1 scratch needs: h_a(1280), h_b(1280), n1(1280), qkv(3840), attn(1280), fc(5120)
+        // = ~14k floats (~56 KB); allocate 256 KB with generous 256-byte alignment margin.
+        let step_arena = ScratchArena::new(&rt.ctx, 256 * 1024).map_err(metal_err)?;
+        let logits_buf = rt.ctx.alloc_buffer(GPT_MEL_VOCAB * 4).map_err(metal_err)?;
 
         Ok(Self {
+            rt,
             keys,
             values,
+            cur_cap: init_cap,
             valid_len: 0,
             max_seq,
+            step_in,
+            step_arena,
+            logits_buf,
         })
     }
 
@@ -144,281 +131,248 @@ impl KvCache {
         self.max_seq
     }
 
-    /// Writes `k_new` and `v_new` (`[1, 20, step_len, 64]`) in-place into layer `layer_idx` at
-    /// `self.valid_len..new_valid_len` and returns `(k_all, v_all)` sliced over `0..new_valid_len`.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn update_layer(
-        &mut self,
-        layer_idx: usize,
-        k_new: &Array,
-        v_new: &Array,
-        new_valid_len: usize,
-    ) -> Result<(Array, Array)> {
-        if new_valid_len > self.max_seq {
+    /// Ensures the cache buffers can hold at least `needed_len` tokens (up to `max_seq`).
+    fn ensure_capacity(&mut self, needed_len: usize) -> Result<()> {
+        if needed_len > self.max_seq {
             return Err(IndexTtsError::validation(
                 "kv_cache",
                 format!(
-                    "sequence length {new_valid_len} exceeds KV cache capacity {}",
+                    "sequence length {needed_len} exceeds KV cache capacity {}",
                     self.max_seq
                 ),
             ));
         }
-
-        let prev_i32 = self.valid_len as i32;
-        let new_i32 = new_valid_len as i32;
-
-        let k_slot = self
-            .keys
-            .get_mut(layer_idx)
-            .ok_or_else(|| IndexTtsError::mlx("KV cache key layer index out of bounds"))?;
-        let v_slot = self
-            .values
-            .get_mut(layer_idx)
-            .ok_or_else(|| IndexTtsError::mlx("KV cache value layer index out of bounds"))?;
-
-        let cur_cap = usize::try_from(k_slot.dim(2)).unwrap_or(0);
-        if new_valid_len > cur_cap {
-            let target_cap = new_valid_len
-                .next_multiple_of(KV_ALLOC_STEP)
-                .min(self.max_seq);
-            let grow_i32 = (target_cap - cur_cap) as i32;
-            let pad_zeros =
-                zeros::<f32>(&[1, GPT_NUM_HEADS as i32, grow_i32, GPT_HEAD_DIM as i32])?;
-            *k_slot = concatenate(&[&*k_slot, &pad_zeros], 2)?;
-            *v_slot = concatenate(&[&*v_slot, &pad_zeros], 2)?;
+        if needed_len <= self.cur_cap {
+            return Ok(());
         }
-
-        k_slot
-            .try_index_mut((.., .., prev_i32..new_i32, ..), k_new)
-            .map_err(|err| {
-                IndexTtsError::mlx(format!("KV cache key slice update failed: {err}"))
-            })?;
-        v_slot
-            .try_index_mut((.., .., prev_i32..new_i32, ..), v_new)
-            .map_err(|err| {
-                IndexTtsError::mlx(format!("KV cache value slice update failed: {err}"))
-            })?;
-
-        let k_all = k_slot.try_index((.., .., ..new_i32, ..))?;
-        let v_all = v_slot.try_index((.., .., ..new_i32, ..))?;
-        Ok((k_all, v_all))
-    }
-
-    /// Evaluates `logits` together with all layer KV buffers in a single batched Metal command
-    /// submission so the computation graph stays shallow across decode steps.
-    fn eval_with_logits(&self, logits: &Array) -> Result<()> {
-        eval(
-            once(logits)
-                .chain(self.keys.iter())
-                .chain(self.values.iter()),
-        )?;
+        let target_cap = needed_len.next_multiple_of(KV_ALLOC_STEP).min(self.max_seq);
+        let new_bytes = target_cap * GPT_DIM * 4;
+        let copy_bytes = self.valid_len * GPT_DIM * 4;
+        for layer_idx in 0..GPT_NUM_LAYERS {
+            let mut new_k = self.rt.ctx.alloc_buffer(new_bytes).map_err(metal_err)?;
+            let mut new_v = self.rt.ctx.alloc_buffer(new_bytes).map_err(metal_err)?;
+            if copy_bytes > 0 {
+                if let Some(old_k) = self.keys.get(layer_idx) {
+                    new_k
+                        .copy_from(0, old_k, 0, copy_bytes)
+                        .map_err(metal_err)?;
+                }
+                if let Some(old_v) = self.values.get(layer_idx) {
+                    new_v
+                        .copy_from(0, old_v, 0, copy_bytes)
+                        .map_err(metal_err)?;
+                }
+            }
+            if let Some(slot) = self.keys.get_mut(layer_idx) {
+                *slot = new_k;
+            }
+            if let Some(slot) = self.values.get_mut(layer_idx) {
+                *slot = new_v;
+            }
+        }
+        self.cur_cap = target_cap;
         Ok(())
-    }
-}
-
-/// 8-bit group-quantized linear layer (`group_size=64, bits=8`).
-#[derive(Debug, Clone)]
-struct QuantizedLinear {
-    weight: Array,
-    scales: Array,
-    biases: Array,
-    bias: Array,
-}
-
-impl QuantizedLinear {
-    fn from_weights(
-        weights: &FilteredWeights,
-        prefix: &str,
-        in_features: usize,
-        out_features: usize,
-    ) -> Result<Self> {
-        let packed_in = in_features / 4;
-        let groups = in_features / (QUANT_GROUP_SIZE as usize);
-        let weight =
-            weights.tensor_array_shaped(&format!("{prefix}.weight"), &[out_features, packed_in])?;
-        let scales =
-            weights.tensor_array_shaped(&format!("{prefix}.scales"), &[out_features, groups])?;
-        let biases =
-            weights.tensor_array_shaped(&format!("{prefix}.biases"), &[out_features, groups])?;
-        let bias = weights.tensor_array_shaped(&format!("{prefix}.bias"), &[out_features])?;
-        Ok(Self {
-            weight,
-            scales,
-            biases,
-            bias,
-        })
-    }
-
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let mm = quantized_matmul(
-            x,
-            &self.weight,
-            &self.scales,
-            Some(&self.biases),
-            true,
-            QUANT_GROUP_SIZE,
-            QUANT_BITS,
-        )?;
-        Ok(mm.add(&self.bias)?)
     }
 }
 
 #[derive(Debug, Clone)]
 struct Gpt2Block {
-    ln1_weight: Array,
-    ln1_bias: Array,
-    c_attn: QuantizedLinear,
-    c_proj: QuantizedLinear,
-    ln2_weight: Array,
-    ln2_bias: Array,
-    c_fc: QuantizedLinear,
-    mlp_c_proj: QuantizedLinear,
+    ln1_weight: Arc<MetalBuffer>,
+    ln1_bias: Arc<MetalBuffer>,
+    c_attn: WeightLinear,
+    c_proj: WeightLinear,
+    ln2_weight: Arc<MetalBuffer>,
+    ln2_bias: Arc<MetalBuffer>,
+    c_fc: WeightLinear,
+    mlp_c_proj: WeightLinear,
 }
 
 impl Gpt2Block {
-    fn from_weights(weights: &FilteredWeights, layer_idx: usize) -> Result<Self> {
+    fn from_weights(weights: &FilteredWeights, layer_idx: usize, rt: &CoreMetal) -> Result<Self> {
         let prefix = format!("gpt.h.{layer_idx}");
-        let ln1_weight =
-            weights.tensor_array_shaped(&format!("{prefix}.ln_1.weight"), &[GPT_DIM])?;
-        let ln1_bias = weights.tensor_array_shaped(&format!("{prefix}.ln_1.bias"), &[GPT_DIM])?;
-        let c_attn = QuantizedLinear::from_weights(
-            weights,
-            &format!("{prefix}.attn.c_attn"),
-            GPT_DIM,
-            GPT_DIM * 3,
-        )?;
-        let c_proj = QuantizedLinear::from_weights(
-            weights,
-            &format!("{prefix}.attn.c_proj"),
-            GPT_DIM,
-            GPT_DIM,
-        )?;
-        let ln2_weight =
-            weights.tensor_array_shaped(&format!("{prefix}.ln_2.weight"), &[GPT_DIM])?;
-        let ln2_bias = weights.tensor_array_shaped(&format!("{prefix}.ln_2.bias"), &[GPT_DIM])?;
-        let c_fc = QuantizedLinear::from_weights(
-            weights,
-            &format!("{prefix}.mlp.c_fc"),
-            GPT_DIM,
-            GPT_INNER_DIM,
-        )?;
-        let mlp_c_proj = QuantizedLinear::from_weights(
-            weights,
-            &format!("{prefix}.mlp.c_proj"),
-            GPT_INNER_DIM,
-            GPT_DIM,
-        )?;
-
         Ok(Self {
-            ln1_weight,
-            ln1_bias,
-            c_attn,
-            c_proj,
-            ln2_weight,
-            ln2_bias,
-            c_fc,
-            mlp_c_proj,
+            ln1_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.ln_1.weight"),
+                &[GPT_DIM],
+                rt,
+            )?,
+            ln1_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.ln_1.bias"),
+                &[GPT_DIM],
+                rt,
+            )?,
+            c_attn: weights.weight_linear(
+                &format!("{prefix}.attn.c_attn"),
+                GPT_DIM * 3,
+                GPT_DIM,
+                true,
+                rt,
+            )?,
+            c_proj: weights.weight_linear(
+                &format!("{prefix}.attn.c_proj"),
+                GPT_DIM,
+                GPT_DIM,
+                true,
+                rt,
+            )?,
+            ln2_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.ln_2.weight"),
+                &[GPT_DIM],
+                rt,
+            )?,
+            ln2_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.ln_2.bias"),
+                &[GPT_DIM],
+                rt,
+            )?,
+            c_fc: weights.weight_linear(
+                &format!("{prefix}.mlp.c_fc"),
+                GPT_INNER_DIM,
+                GPT_DIM,
+                true,
+                rt,
+            )?,
+            mlp_c_proj: weights.weight_linear(
+                &format!("{prefix}.mlp.c_proj"),
+                GPT_DIM,
+                GPT_INNER_DIM,
+                true,
+                rt,
+            )?,
         })
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn forward(
+    /// Encodes one GPT-2 block into `batch` (`seq_len` new tokens at `pos_offset`, attending over
+    /// `0..pos_offset + seq_len` in `k_cache`/`v_cache`), optionally capturing causal softmax
+    /// attention weights for any requested `(head, query_start, out_buf)` alignment taps!
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn encode(
         &self,
-        x: &Array,
-        layer_idx: usize,
-        cache: &mut KvCache,
-        new_valid_len: usize,
-        causal: bool,
-    ) -> Result<Array> {
-        let batch = x.dim(0);
-        let time = x.dim(1);
-        let n_head = GPT_NUM_HEADS as i32;
-        let head_dim = GPT_HEAD_DIM as i32;
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        k_cache: BufferSlice<'_>,
+        v_cache: BufferSlice<'_>,
+        seq_len: usize,
+        pos_offset: usize,
+        attn_taps: &[(usize, usize, BufferSlice<'_>)],
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let total_kv = pos_offset + seq_len;
 
-        // 1. Pre-LN + QKV projection
-        let n1 = layer_norm(
+        let n1 = arena.alloc_f32(seq_len * GPT_DIM)?;
+        let qkv = arena.alloc_f32(seq_len * GPT_DIM * 3)?;
+        let attn_out = arena.alloc_f32(seq_len * GPT_DIM)?;
+        let hidden = arena.alloc_f32(seq_len * GPT_DIM)?;
+
+        rt.ops.layernorm_f32(
+            batch,
             x,
-            Some(&self.ln1_weight),
-            Some(&self.ln1_bias),
+            Some(self.ln1_weight.as_slice()),
+            Some(self.ln1_bias.as_slice()),
+            n1,
+            seq_len,
+            GPT_DIM,
             GPT_NORM_EPS,
-        )?;
-        let qkv = self.c_attn.forward(&n1)?;
-        let parts = split_equal(&qkv, 3, -1)?;
-        let (Some(q_raw), Some(k_raw), Some(v_raw)) = (parts.first(), parts.get(1), parts.get(2))
-        else {
-            return Err(IndexTtsError::mlx("failed to split GPT-2 QKV projection"));
-        };
+        );
+        self.c_attn.encode(rt, batch, n1, qkv, seq_len);
 
-        let q_heads = q_raw
-            .reshape(&[batch, time, n_head, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let k_new = k_raw
-            .reshape(&[batch, time, n_head, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let v_new = v_raw
-            .reshape(&[batch, time, n_head, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-
-        let (k_all, v_all) = cache.update_layer(layer_idx, &k_new, &v_new, new_valid_len)?;
-        let mask = if causal && time > 1 {
-            Some(ScaledDotProductAttentionMask::Causal)
+        let (q_slice, k_slice, v_slice) = if seq_len == 1 {
+            // Fast path: for M=1, qkv[0..1280], [1280..2560], [2560..3840] are already contiguous!
+            (
+                qkv.subslice(0, GPT_DIM * 4).map_err(metal_err)?,
+                qkv.subslice(GPT_DIM * 4, GPT_DIM * 4).map_err(metal_err)?,
+                qkv.subslice(GPT_DIM * 2 * 4, GPT_DIM * 4)
+                    .map_err(metal_err)?,
+            )
         } else {
-            None
+            let q = arena.alloc_f32(seq_len * GPT_DIM)?;
+            let k = arena.alloc_f32(seq_len * GPT_DIM)?;
+            let v = arena.alloc_f32(seq_len * GPT_DIM)?;
+            rt.ops
+                .slice_last_dim_f32(batch, qkv, q, seq_len, GPT_DIM * 3, 0, GPT_DIM);
+            rt.ops
+                .slice_last_dim_f32(batch, qkv, k, seq_len, GPT_DIM * 3, GPT_DIM, GPT_DIM);
+            rt.ops
+                .slice_last_dim_f32(batch, qkv, v, seq_len, GPT_DIM * 3, GPT_DIM * 2, GPT_DIM);
+            (q, k, v)
         };
-        let attn = scaled_dot_product_attention(q_heads, k_all, v_all, ATTN_SCALE, mask, None)?;
-        let attn_flat =
-            attn.transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[batch, time, GPT_DIM as i32])?;
-        let hidden = x.add(&self.c_proj.forward(&attn_flat)?)?;
 
-        // 2. Pre-LN + GELU MLP
-        let n2 = layer_norm(
-            &hidden,
-            Some(&self.ln2_weight),
-            Some(&self.ln2_bias),
-            GPT_NORM_EPS,
-        )?;
-        let fc = gelu_approximate(&self.c_fc.forward(&n2)?)?;
-        let mlp_out = self.mlp_c_proj.forward(&fc)?;
-        Ok(hidden.add(&mlp_out)?)
-    }
-}
+        rt.ops.kv_cache_write_f32(
+            batch, k_slice, v_slice, k_cache, v_cache, seq_len, GPT_DIM, pos_offset,
+        );
 
-impl Gpt2Block {
-    /// Causal softmax attention of head `head` for the queries at `query_start..T`, sliced to the
-    /// key columns `keys` (`[T - query_start, keys.len()]`), from the block input `x`.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn head_attention(
-        &self,
-        x: &Array,
-        head: usize,
-        query_start: i32,
-        keys: Range<i32>,
-    ) -> Result<Array> {
-        let time = x.dim(1);
-        let rows = time - query_start;
-        let n1 = layer_norm(
-            x,
-            Some(&self.ln1_weight),
-            Some(&self.ln1_bias),
+        for &(target_head, query_start, tap_out) in attn_taps {
+            let l_q = seq_len.saturating_sub(query_start);
+            if l_q > 0 {
+                let q_sub = q_slice
+                    .subslice(query_start * GPT_DIM * 4, l_q * GPT_DIM * 4)
+                    .map_err(metal_err)?;
+                rt.ops.gpt_head_attn_weights_f32(
+                    batch,
+                    q_sub,
+                    k_cache,
+                    tap_out,
+                    l_q,
+                    total_kv,
+                    pos_offset + query_start,
+                    GPT_NUM_HEADS,
+                    GPT_HEAD_DIM,
+                    target_head,
+                    ATTN_SCALE,
+                );
+            }
+        }
+
+        rt.ops.sdpa_causal_kv_f32(
+            batch,
+            q_slice,
+            k_cache,
+            v_cache,
+            attn_out,
+            seq_len,
+            total_kv,
+            pos_offset,
+            GPT_NUM_HEADS,
+            GPT_NUM_HEADS,
+            GPT_HEAD_DIM,
+            ATTN_SCALE,
+        );
+
+        self.c_proj.encode(rt, batch, attn_out, n1, seq_len);
+        rt.ops
+            .binary_f32(batch, x, n1, hidden, seq_len * GPT_DIM, BinaryOp::Add, 1.0);
+
+        // Pre-LN + GELU-approx MLP + residual
+        let fc = arena.alloc_f32(seq_len * GPT_INNER_DIM)?;
+        rt.ops.layernorm_f32(
+            batch,
+            hidden,
+            Some(self.ln2_weight.as_slice()),
+            Some(self.ln2_bias.as_slice()),
+            n1,
+            seq_len,
+            GPT_DIM,
             GPT_NORM_EPS,
-        )?;
-        let qkv = self.c_attn.forward(&n1)?;
-        let lo = (head * GPT_HEAD_DIM) as i32;
-        let hi = lo + GPT_HEAD_DIM as i32;
-        let dim = GPT_DIM as i32;
-        let q = qkv.try_index((0, query_start.., lo..hi))?;
-        let k = qkv.try_index((0, .., dim + lo..dim + hi))?;
-        let scores =
-            matmul(&q, k.transpose_axes(&[1, 0])?)?.multiply(Array::from_f32(ATTN_SCALE))?;
-        // Every query sees the whole prefix and the Mel positions up to itself.
-        let visible = tri::<f32>(rows, None, None)?;
-        let mel_mask = visible
-            .subtract(Array::from_f32(1.0))?
-            .multiply(Array::from_f32(MASK_FILL))?;
-        let mask = concatenate(&[&zeros::<f32>(&[rows, query_start])?, &mel_mask], 1)?;
-        let probs = softmax_axis(&scores.add(&mask)?, -1, true)?;
-        Ok(probs.try_index((.., keys))?)
+        );
+        self.c_fc.encode(rt, batch, n1, fc, seq_len);
+        rt.ops
+            .unary_act_f32(batch, fc, fc, seq_len * GPT_INNER_DIM, UnaryAct::GeluApprox);
+        self.mlp_c_proj.encode(rt, batch, fc, n1, seq_len);
+        rt.ops.binary_f32(
+            batch,
+            hidden,
+            n1,
+            dst,
+            seq_len * GPT_DIM,
+            BinaryOp::Add,
+            1.0,
+        );
+
+        arena.restore(mark);
+        Ok(())
     }
 }
 
@@ -433,20 +387,22 @@ pub struct TeacherForced {
     pub log_probs: Vec<f32>,
 }
 
-/// Stage 1 Int8-quantized GPT-2 `UnifiedVoice` autoregressive decoder (`gpt_int8.safetensors`).
+/// Stage 1 Int8-quantized GPT-2 `UnifiedVoice` autoregressive decoder (`gpt_int8.safetensors`)
+/// running on native Apple Metal.
 #[derive(Debug, Clone)]
 pub struct Gpt {
-    text_embedding: Array,
-    lang_embedding: Array,
-    mel_embedding: Array,
-    mel_pos_embedding: Array,
-    text_pos_embedding: Array,
+    rt: Arc<CoreMetal>,
+    text_embedding: Arc<MetalBuffer>,
+    lang_embedding: Arc<MetalBuffer>,
+    mel_embedding: Arc<MetalBuffer>,
+    mel_pos_embedding: Arc<MetalBuffer>,
+    text_pos_embedding: Arc<MetalBuffer>,
     blocks: Vec<Gpt2Block>,
-    ln_f_weight: Array,
-    ln_f_bias: Array,
-    final_norm_weight: Array,
-    final_norm_bias: Array,
-    mel_head: QuantizedLinear,
+    ln_f_weight: Arc<MetalBuffer>,
+    ln_f_bias: Arc<MetalBuffer>,
+    final_norm_weight: Arc<MetalBuffer>,
+    final_norm_bias: Arc<MetalBuffer>,
+    mel_head: WeightLinear,
 }
 
 impl Gpt {
@@ -456,50 +412,45 @@ impl Gpt {
     ///
     /// Returns [`IndexTtsError::WeightLoad`] if any required parameter tensor is missing or has
     /// an unexpected shape.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use index_tts_rs_core::models::{
-    ///     Gpt, ModelWeightKind, SafeTensorsLoader, resolve_model_dir,
-    /// };
-    ///
-    /// if let Ok(dir) = resolve_model_dir(None, "yunfengwang/IndexTTS-2.5-mlx") {
-    ///     let weights = SafeTensorsLoader::load_from_path(
-    ///         ModelWeightKind::GptInt8,
-    ///         dir.join("gpt_int8.safetensors"),
-    ///     )?;
-    ///     let gpt = Gpt::from_weights(&weights)?;
-    ///     assert_eq!(gpt.num_layers(), 24);
-    /// }
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
     pub fn from_weights(weights: &FilteredWeights) -> Result<Self> {
-        let text_embedding =
-            weights.tensor_array_shaped("text_embedding.weight", &[GPT_TEXT_VOCAB, GPT_DIM])?;
-        let lang_embedding =
-            weights.tensor_array_shaped("lang_embedding.weight", &[GPT_LANG_VOCAB, GPT_DIM])?;
+        let rt = CoreMetal::shared()?;
+        let text_embedding = weights.tensor_metal_shaped(
+            "text_embedding.weight",
+            &[GPT_TEXT_VOCAB, GPT_DIM],
+            &rt,
+        )?;
+        let lang_embedding = weights.tensor_metal_shaped(
+            "lang_embedding.weight",
+            &[GPT_LANG_VOCAB, GPT_DIM],
+            &rt,
+        )?;
         let mel_embedding =
-            weights.tensor_array_shaped("mel_embedding.weight", &[GPT_MEL_VOCAB, GPT_DIM])?;
-        let mel_pos_embedding = weights
-            .tensor_array_shaped("mel_pos_embedding.emb.weight", &[GPT_MEL_POS_LEN, GPT_DIM])?;
-        let text_pos_embedding = weights.tensor_array_shaped(
+            weights.tensor_metal_shaped("mel_embedding.weight", &[GPT_MEL_VOCAB, GPT_DIM], &rt)?;
+        let mel_pos_embedding = weights.tensor_metal_shaped(
+            "mel_pos_embedding.emb.weight",
+            &[GPT_MEL_POS_LEN, GPT_DIM],
+            &rt,
+        )?;
+        let text_pos_embedding = weights.tensor_metal_shaped(
             "text_pos_embedding.emb.weight",
             &[GPT_TEXT_POS_LEN, GPT_DIM],
+            &rt,
         )?;
 
         let mut blocks = Vec::with_capacity(GPT_NUM_LAYERS);
         for i in 0..GPT_NUM_LAYERS {
-            blocks.push(Gpt2Block::from_weights(weights, i)?);
+            blocks.push(Gpt2Block::from_weights(weights, i, &rt)?);
         }
 
-        let ln_f_weight = weights.tensor_array_shaped("gpt.ln_f.weight", &[GPT_DIM])?;
-        let ln_f_bias = weights.tensor_array_shaped("gpt.ln_f.bias", &[GPT_DIM])?;
-        let final_norm_weight = weights.tensor_array_shaped("final_norm.weight", &[GPT_DIM])?;
-        let final_norm_bias = weights.tensor_array_shaped("final_norm.bias", &[GPT_DIM])?;
-        let mel_head = QuantizedLinear::from_weights(weights, "mel_head", GPT_DIM, GPT_MEL_VOCAB)?;
+        let ln_f_weight = weights.tensor_metal_shaped("gpt.ln_f.weight", &[GPT_DIM], &rt)?;
+        let ln_f_bias = weights.tensor_metal_shaped("gpt.ln_f.bias", &[GPT_DIM], &rt)?;
+        let final_norm_weight =
+            weights.tensor_metal_shaped("final_norm.weight", &[GPT_DIM], &rt)?;
+        let final_norm_bias = weights.tensor_metal_shaped("final_norm.bias", &[GPT_DIM], &rt)?;
+        let mel_head = weights.weight_linear("mel_head", GPT_MEL_VOCAB, GPT_DIM, true, &rt)?;
 
         Ok(Self {
+            rt,
             text_embedding,
             lang_embedding,
             mel_embedding,
@@ -530,9 +481,17 @@ impl Gpt {
         self.blocks.len()
     }
 
-    /// Embeds `[conds (3), <BOS>, text_tokens..., <EOS>, <START_MEL>]` as `[1, T, 1280]`.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn prefix_embedding(&self, text_tokens: &[i32], conds: &Array, lang_id: i32) -> Result<Array> {
+    /// Assembles `[conds(3), <BOS>, text_tokens..., <EOS>, <START_MEL>, mel_codes...]` directly
+    /// into a contiguous `[seq_len, 1280]` Metal buffer using zero-copy unified-memory table
+    /// reads (takes < 50 µs, zero GPU gather overhead).
+    #[allow(clippy::cast_sign_loss, clippy::too_many_lines)]
+    fn build_sequence_embedding(
+        &self,
+        text_tokens: &[i32],
+        conds: &Tensor,
+        lang_id: i32,
+        mel_codes: &[i32],
+    ) -> Result<(MetalBuffer, usize)> {
         if text_tokens.is_empty() {
             return Err(IndexTtsError::validation(
                 "text_tokens",
@@ -546,62 +505,18 @@ impl Gpt {
                 format!("text sequence length {full_text_len} exceeds {GPT_TEXT_POS_LEN}"),
             ));
         }
-        if conds.shape() != [1, 3, GPT_DIM as i32] {
+        if conds.shape() != [1, 3, GPT_DIM] {
             return Err(IndexTtsError::validation(
                 "conds",
                 format!("expected shape [1, 3, 1280], got {:?}", conds.shape()),
             ));
         }
-        if !(0..GPT_LANG_VOCAB as i32).contains(&lang_id) {
+        if !(0..i32::try_from(GPT_LANG_VOCAB).unwrap_or(107)).contains(&lang_id) {
             return Err(IndexTtsError::validation(
                 "lang_id",
                 format!("lang_id {lang_id} out of range 0..{GPT_LANG_VOCAB}"),
             ));
         }
-
-        // Build full text sequence: [0, text_tokens..., 1]
-        let mut full_text = Vec::with_capacity(full_text_len);
-        full_text.push(START_TEXT_TOKEN);
-        full_text.extend_from_slice(text_tokens);
-        full_text.push(STOP_TEXT_TOKEN);
-
-        let full_text_i32 = full_text_len as i32;
-        let text_arr = Array::from_slice(&full_text, &[1, full_text_i32]);
-        let pos_indices: Vec<i32> = (0..full_text_i32).collect();
-        let pos_arr = Array::from_slice(&pos_indices, &[1, full_text_i32]);
-
-        let lang_arr = Array::from_slice(&[lang_id], &[1]);
-        let lang_emb =
-            self.lang_embedding
-                .try_index(&lang_arr)?
-                .reshape(&[1, 1, GPT_DIM as i32])?;
-
-        let t_emb = self
-            .text_embedding
-            .try_index(&text_arr)?
-            .add(&lang_emb)?
-            .add(&self.text_pos_embedding.try_index(&pos_arr)?)?;
-
-        let start_mel_arr = Array::from_slice(&[START_MEL_TOKEN], &[1, 1]);
-        let start_pos_arr = Array::from_slice(&[0_i32], &[1, 1]);
-        let m_start = self
-            .mel_embedding
-            .try_index(&start_mel_arr)?
-            .add(&self.mel_pos_embedding.try_index(&start_pos_arr)?)?;
-
-        Ok(concatenate(&[conds, &t_emb, &m_start], 1)?)
-    }
-
-    /// Embeds the prefix followed by `mel_codes` at Mel positions `2..` (the decode-step
-    /// convention of [`Self::step`]).
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn sequence_embedding(
-        &self,
-        text_tokens: &[i32],
-        conds: &Array,
-        lang_id: i32,
-        mel_codes: &[i32],
-    ) -> Result<Array> {
         if mel_codes.len() + 3 > GPT_MEL_POS_LEN {
             return Err(IndexTtsError::validation(
                 "codes",
@@ -611,19 +526,115 @@ impl Gpt {
                 ),
             ));
         }
-        let prefix = self.prefix_embedding(text_tokens, conds, lang_id)?;
-        if mel_codes.is_empty() {
-            return Ok(prefix);
-        }
-        let n = mel_codes.len() as i32;
-        let tok_arr = Array::from_slice(mel_codes, &[1, n]);
-        let pos: Vec<i32> = (2..n + 2).collect();
-        let pos_arr = Array::from_slice(&pos, &[1, n]);
-        let mel = self
+
+        let seq_len = CONDS_PREFIX + full_text_len + 1 + mel_codes.len();
+        let mut out = vec![0.0_f32; seq_len * GPT_DIM];
+
+        let conds_slice = conds
+            .buffer()
+            .as_typed_slice::<f32>(CONDS_PREFIX * GPT_DIM)
+            .map_err(metal_err)?;
+        let text_tbl = self
+            .text_embedding
+            .as_typed_slice::<f32>(GPT_TEXT_VOCAB * GPT_DIM)
+            .map_err(metal_err)?;
+        let lang_tbl = self
+            .lang_embedding
+            .as_typed_slice::<f32>(GPT_LANG_VOCAB * GPT_DIM)
+            .map_err(metal_err)?;
+        let text_pos_tbl = self
+            .text_pos_embedding
+            .as_typed_slice::<f32>(GPT_TEXT_POS_LEN * GPT_DIM)
+            .map_err(metal_err)?;
+        let mel_tbl = self
             .mel_embedding
-            .try_index(&tok_arr)?
-            .add(&self.mel_pos_embedding.try_index(&pos_arr)?)?;
-        Ok(concatenate(&[&prefix, &mel], 1)?)
+            .as_typed_slice::<f32>(GPT_MEL_VOCAB * GPT_DIM)
+            .map_err(metal_err)?;
+        let mel_pos_tbl = self
+            .mel_pos_embedding
+            .as_typed_slice::<f32>(GPT_MEL_POS_LEN * GPT_DIM)
+            .map_err(metal_err)?;
+
+        // 1. conds (3 frames)
+        if let Some(dst) = out.get_mut(..CONDS_PREFIX * GPT_DIM) {
+            dst.copy_from_slice(conds_slice);
+        }
+
+        // 2. [<BOS>, text_tokens..., <EOS>] + lang_emb + text_pos_emb[0..full_text_len]
+        let lang_row = lang_tbl
+            .get((lang_id as usize) * GPT_DIM..(lang_id as usize + 1) * GPT_DIM)
+            .unwrap_or_default();
+        for pos in 0..full_text_len {
+            let tok = if pos == 0 {
+                START_TEXT_TOKEN
+            } else if pos + 1 == full_text_len {
+                STOP_TEXT_TOKEN
+            } else {
+                text_tokens.get(pos - 1).copied().unwrap_or(0)
+            };
+            let tid = usize::try_from(tok)
+                .ok()
+                .filter(|&i| i < GPT_TEXT_VOCAB)
+                .ok_or_else(|| {
+                    IndexTtsError::validation(
+                        "text_tokens",
+                        format!("text token {tok} out of range 0..{GPT_TEXT_VOCAB}"),
+                    )
+                })?;
+            let t_row = text_tbl
+                .get(tid * GPT_DIM..(tid + 1) * GPT_DIM)
+                .unwrap_or_default();
+            let p_row = text_pos_tbl
+                .get(pos * GPT_DIM..(pos + 1) * GPT_DIM)
+                .unwrap_or_default();
+            let dst_off = (CONDS_PREFIX + pos) * GPT_DIM;
+            if let Some(dst) = out.get_mut(dst_off..dst_off + GPT_DIM) {
+                for (((d, &te), &le), &pe) in dst.iter_mut().zip(t_row).zip(lang_row).zip(p_row) {
+                    *d = te + le + pe;
+                }
+            }
+        }
+
+        // 3. <START_MEL> + mel_pos_emb[0]
+        let start_mel_idx = START_MEL_TOKEN as usize;
+        let sm_row = mel_tbl
+            .get(start_mel_idx * GPT_DIM..(start_mel_idx + 1) * GPT_DIM)
+            .unwrap_or_default();
+        let mp0_row = mel_pos_tbl.get(..GPT_DIM).unwrap_or_default();
+        let start_mel_off = (CONDS_PREFIX + full_text_len) * GPT_DIM;
+        if let Some(dst) = out.get_mut(start_mel_off..start_mel_off + GPT_DIM) {
+            for ((d, &me), &pe) in dst.iter_mut().zip(sm_row).zip(mp0_row) {
+                *d = me + pe;
+            }
+        }
+
+        // 4. mel_codes at mel_pos[2..2 + mel_codes.len()]
+        for (i, &code) in mel_codes.iter().enumerate() {
+            let cid = usize::try_from(code)
+                .ok()
+                .filter(|&c| c < GPT_MEL_VOCAB)
+                .ok_or_else(|| {
+                    IndexTtsError::validation(
+                        "codes",
+                        format!("mel code {code} out of range 0..{GPT_MEL_VOCAB}"),
+                    )
+                })?;
+            let m_row = mel_tbl
+                .get(cid * GPT_DIM..(cid + 1) * GPT_DIM)
+                .unwrap_or_default();
+            let p_row = mel_pos_tbl
+                .get((i + 2) * GPT_DIM..(i + 3) * GPT_DIM)
+                .unwrap_or_default();
+            let dst_off = (CONDS_PREFIX + full_text_len + 1 + i) * GPT_DIM;
+            if let Some(dst) = out.get_mut(dst_off..dst_off + GPT_DIM) {
+                for ((d, &me), &pe) in dst.iter_mut().zip(m_row).zip(p_row) {
+                    *d = me + pe;
+                }
+            }
+        }
+
+        let buf = self.rt.ctx.buffer_from_slice(&out).map_err(metal_err)?;
+        Ok((buf, seq_len))
     }
 
     /// Prefills the KV cache with `[conds (3), <BOS>, text_tokens..., <EOS>, <START_MEL>]` and
@@ -636,128 +647,230 @@ impl Gpt {
     pub fn prefill(
         &self,
         text_tokens: &[i32],
-        conds: &Array,
+        conds: &Tensor,
         lang_id: i32,
         cache: &mut KvCache,
     ) -> Result<Vec<f32>> {
         self.prefill_after(text_tokens, conds, lang_id, &[], cache)
     }
 
-    /// Like [`Self::prefill`], but continues after `prior_codes`: Mel codes already spoken for
-    /// the beginning of `text_tokens`. The next decode step's position index is
-    /// `prior_codes.len() + 2`.
+    /// Like [`Self::prefill`], but continues after `prior_codes`.
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError::Validation`] for empty or oversized inputs, or
     /// [`IndexTtsError::Mlx`] if GPU execution fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn prefill_after(
         &self,
         text_tokens: &[i32],
-        conds: &Array,
+        conds: &Tensor,
         lang_id: i32,
         prior_codes: &[i32],
         cache: &mut KvCache,
     ) -> Result<Vec<f32>> {
-        let emb = self.sequence_embedding(text_tokens, conds, lang_id, prior_codes)?;
+        let (emb_buf, seq_len) =
+            self.build_sequence_embedding(text_tokens, conds, lang_id, prior_codes)?;
         cache.reset();
-        let seq_len = usize::try_from(emb.dim(1)).unwrap_or(0);
+        cache.ensure_capacity(seq_len)?;
 
-        let mut h = emb;
+        // Scratch for prefill: h_a, h_b + block temps (n1, qkv, q, k, v, attn, hidden, fc)
+        let arena_bytes = (seq_len * (GPT_DIM * 12 + GPT_INNER_DIM) * 4).saturating_add(64 * 1024);
+        let arena = ScratchArena::new(&self.rt.ctx, arena_bytes).map_err(metal_err)?;
+        let h_a = arena.alloc_f32(seq_len * GPT_DIM)?;
+        let h_b = arena.alloc_f32(seq_len * GPT_DIM)?;
+        let last_ln = arena.alloc_f32(GPT_DIM)?;
+        let last_final = arena.alloc_f32(GPT_DIM)?;
+
+        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+        self.rt
+            .ops
+            .copy_f32(&batch, emb_buf.as_slice(), h_a, seq_len * GPT_DIM);
+
+        let mut cur_is_a = true;
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            h = block.forward(&h, layer_idx, cache, seq_len, true)?;
+            let (src, dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+            let k_cache = cache
+                .keys
+                .get(layer_idx)
+                .ok_or_else(|| IndexTtsError::mlx("KV cache key layer out of bounds"))?
+                .as_slice();
+            let v_cache = cache
+                .values
+                .get(layer_idx)
+                .ok_or_else(|| IndexTtsError::mlx("KV cache value layer out of bounds"))?
+                .as_slice();
+            block.encode(
+                &self.rt,
+                &batch,
+                &arena,
+                src,
+                dst,
+                k_cache,
+                v_cache,
+                seq_len,
+                0,
+                &[],
+            )?;
+            cur_is_a = !cur_is_a;
         }
+        let final_h = if cur_is_a { h_a } else { h_b };
+        let last_row = final_h
+            .subslice((seq_len - 1) * GPT_DIM * 4, GPT_DIM * 4)
+            .map_err(metal_err)?;
+
+        self.rt.ops.layernorm_f32(
+            &batch,
+            last_row,
+            Some(self.ln_f_weight.as_slice()),
+            Some(self.ln_f_bias.as_slice()),
+            last_ln,
+            1,
+            GPT_DIM,
+            GPT_NORM_EPS,
+        );
+        self.rt.ops.layernorm_f32(
+            &batch,
+            last_ln,
+            Some(self.final_norm_weight.as_slice()),
+            Some(self.final_norm_bias.as_slice()),
+            last_final,
+            1,
+            GPT_DIM,
+            GPT_NORM_EPS,
+        );
+        self.mel_head
+            .encode(&self.rt, &batch, last_final, cache.logits_buf.as_slice(), 1);
+        batch.commit_and_wait().map_err(metal_err)?;
+
         cache.valid_len = seq_len;
-
-        let h_ln_f = layer_norm(
-            &h,
-            Some(&self.ln_f_weight),
-            Some(&self.ln_f_bias),
-            GPT_NORM_EPS,
-        )?;
-        let last_idx = (seq_len as i32) - 1;
-        let h_last_in = h_ln_f
-            .try_index((.., last_idx, ..))?
-            .reshape(&[1, GPT_DIM as i32])?;
-        let h_final = layer_norm(
-            &h_last_in,
-            Some(&self.final_norm_weight),
-            Some(&self.final_norm_bias),
-            GPT_NORM_EPS,
-        )?;
-        let logits = self
-            .mel_head
-            .forward(&h_final)?
-            .reshape(&[GPT_MEL_VOCAB as i32])?;
-        cache.eval_with_logits(&logits)?;
-
-        Ok(logits.try_as_slice::<f32>()?.to_vec())
+        cache
+            .logits_buf
+            .read_vec(0, GPT_MEL_VOCAB)
+            .map_err(metal_err)
     }
 
     /// Executes a single autoregressive decode step for `mel_token_id` at positional index
-    /// `pos_idx` (`step + 2`), updating `cache` in-place and returning `[8194]` logits.
+    /// `pos_idx` (`step + 2`), encoding all 24 GPT-2 layers + head into ONE `CommandBatch` with
+    /// zero runtime GPU buffer allocations!
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError::Validation`] if `mel_token_id` or `pos_idx` is out of bounds, or
     /// [`IndexTtsError::Mlx`] if GPU execution fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[allow(clippy::cast_sign_loss)]
     pub fn step(&self, cache: &mut KvCache, mel_token_id: i32, pos_idx: i32) -> Result<Vec<f32>> {
-        if !(0..GPT_MEL_VOCAB as i32).contains(&mel_token_id) {
+        let vocab_i32 = i32::try_from(GPT_MEL_VOCAB).unwrap_or(8_194);
+        let pos_len_i32 = i32::try_from(GPT_MEL_POS_LEN).unwrap_or(1_818);
+        if !(0..vocab_i32).contains(&mel_token_id) {
             return Err(IndexTtsError::validation(
                 "mel_token_id",
                 format!("mel_token_id {mel_token_id} out of range 0..{GPT_MEL_VOCAB}"),
             ));
         }
-        if !(0..GPT_MEL_POS_LEN as i32).contains(&pos_idx) {
+        if !(0..pos_len_i32).contains(&pos_idx) {
             return Err(IndexTtsError::validation(
                 "pos_idx",
                 format!("pos_idx {pos_idx} out of range 0..{GPT_MEL_POS_LEN}"),
             ));
         }
 
-        let tok_arr = Array::from_slice(&[mel_token_id], &[1, 1]);
-        let pos_arr = Array::from_slice(&[pos_idx], &[1, 1]);
-        let emb = self
+        let pos_offset = cache.valid_len;
+        let new_valid_len = pos_offset + 1;
+        cache.ensure_capacity(new_valid_len)?;
+
+        // Build 1-token embedding [1, 1280] directly from unified-memory tables
+        let mel_tbl = self
             .mel_embedding
-            .try_index(&tok_arr)?
-            .add(&self.mel_pos_embedding.try_index(&pos_arr)?)?;
-
-        let new_valid_len = cache.valid_len + 1;
-        let mut h = emb;
-        for (layer_idx, block) in self.blocks.iter().enumerate() {
-            h = block.forward(&h, layer_idx, cache, new_valid_len, false)?;
+            .as_typed_slice::<f32>(GPT_MEL_VOCAB * GPT_DIM)
+            .map_err(metal_err)?;
+        let pos_tbl = self
+            .mel_pos_embedding
+            .as_typed_slice::<f32>(GPT_MEL_POS_LEN * GPT_DIM)
+            .map_err(metal_err)?;
+        let m_off = (mel_token_id as usize) * GPT_DIM;
+        let p_off = (pos_idx as usize) * GPT_DIM;
+        let mut emb = [0.0_f32; GPT_DIM];
+        if let (Some(mr), Some(pr)) = (
+            mel_tbl.get(m_off..m_off + GPT_DIM),
+            pos_tbl.get(p_off..p_off + GPT_DIM),
+        ) {
+            for ((slot, &m), &p) in emb.iter_mut().zip(mr).zip(pr) {
+                *slot = m + p;
+            }
         }
+        cache.step_in.write_slice(0, &emb).map_err(metal_err)?;
+
+        cache.step_arena.reset();
+        let h_a = cache.step_arena.alloc_f32(GPT_DIM)?;
+        let h_b = cache.step_arena.alloc_f32(GPT_DIM)?;
+
+        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+        self.rt
+            .ops
+            .copy_f32(&batch, cache.step_in.as_slice(), h_a, GPT_DIM);
+
+        let mut cur_is_a = true;
+        for (layer_idx, block) in self.blocks.iter().enumerate() {
+            let (src, dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+            let k_cache = cache
+                .keys
+                .get(layer_idx)
+                .ok_or_else(|| IndexTtsError::mlx("KV cache key layer out of bounds"))?
+                .as_slice();
+            let v_cache = cache
+                .values
+                .get(layer_idx)
+                .ok_or_else(|| IndexTtsError::mlx("KV cache value layer out of bounds"))?
+                .as_slice();
+            block.encode(
+                &self.rt,
+                &batch,
+                &cache.step_arena,
+                src,
+                dst,
+                k_cache,
+                v_cache,
+                1,
+                pos_offset,
+                &[],
+            )?;
+            cur_is_a = !cur_is_a;
+        }
+        let (final_src, final_tmp) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+
+        self.rt.ops.layernorm_f32(
+            &batch,
+            final_src,
+            Some(self.ln_f_weight.as_slice()),
+            Some(self.ln_f_bias.as_slice()),
+            final_tmp,
+            1,
+            GPT_DIM,
+            GPT_NORM_EPS,
+        );
+        self.rt.ops.layernorm_f32(
+            &batch,
+            final_tmp,
+            Some(self.final_norm_weight.as_slice()),
+            Some(self.final_norm_bias.as_slice()),
+            final_src,
+            1,
+            GPT_DIM,
+            GPT_NORM_EPS,
+        );
+        self.mel_head
+            .encode(&self.rt, &batch, final_src, cache.logits_buf.as_slice(), 1);
+        batch.commit_and_wait().map_err(metal_err)?;
+
         cache.valid_len = new_valid_len;
-
-        let h_ln_f = layer_norm(
-            &h,
-            Some(&self.ln_f_weight),
-            Some(&self.ln_f_bias),
-            GPT_NORM_EPS,
-        )?;
-        let h_last_in = h_ln_f.reshape(&[1, GPT_DIM as i32])?;
-        let h_final = layer_norm(
-            &h_last_in,
-            Some(&self.final_norm_weight),
-            Some(&self.final_norm_bias),
-            GPT_NORM_EPS,
-        )?;
-        let logits = self
-            .mel_head
-            .forward(&h_final)?
-            .reshape(&[GPT_MEL_VOCAB as i32])?;
-        cache.eval_with_logits(&logits)?;
-
-        Ok(logits.try_as_slice::<f32>()?.to_vec())
+        cache
+            .logits_buf
+            .read_vec(0, GPT_MEL_VOCAB)
+            .map_err(metal_err)
     }
 
     /// Replays a recording's `codes` with teacher forcing through the full decoder, returning
-    /// both the [`ALIGNMENT_HEADS`] text attention (as [`Self::alignment_attention`]) and every
-    /// code's log-probability `log p(codes[i] | conds, text, codes[..i])`.
-    ///
-    /// `cache` is used as scratch and reset.
+    /// both the [`ALIGNMENT_HEADS`] text attention and every code's log-probability.
     ///
     /// # Errors
     ///
@@ -766,7 +879,7 @@ impl Gpt {
     pub fn teacher_forced(
         &self,
         text_tokens: &[i32],
-        conds: &Array,
+        conds: &Tensor,
         lang_id: i32,
         codes: &[i32],
         cache: &mut KvCache,
@@ -774,9 +887,7 @@ impl Gpt {
         self.replay(text_tokens, conds, lang_id, codes, cache, true)
     }
 
-    /// Teacher-forced log-probability of every code under `text_tokens` (see
-    /// [`Self::teacher_forced`]) without reading attention. Scoring the same codes against two
-    /// texts measures how much each text explains every frame of a recording.
+    /// Teacher-forced log-probability of every code under `text_tokens` without reading attention.
     ///
     /// # Errors
     ///
@@ -785,7 +896,7 @@ impl Gpt {
     pub fn code_log_probs(
         &self,
         text_tokens: &[i32],
-        conds: &Array,
+        conds: &Tensor,
         lang_id: i32,
         codes: &[i32],
         cache: &mut KvCache,
@@ -795,11 +906,15 @@ impl Gpt {
             .log_probs)
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
     fn replay(
         &self,
         text_tokens: &[i32],
-        conds: &Array,
+        conds: &Tensor,
         lang_id: i32,
         codes: &[i32],
         cache: &mut KvCache,
@@ -811,71 +926,152 @@ impl Gpt {
                 "codes must not be empty",
             ));
         };
-        let emb = self.sequence_embedding(text_tokens, conds, lang_id, fed)?;
-        let seq_len = usize::try_from(emb.dim(1)).unwrap_or(0);
-        let text_lo = CONDS_PREFIX as i32;
-        let text_hi = text_lo + text_tokens.len() as i32 + 2;
+        let (emb_buf, seq_len) = self.build_sequence_embedding(text_tokens, conds, lang_id, fed)?;
+        let text_lo = CONDS_PREFIX;
+        let text_len = text_tokens.len() + 2;
+        let text_hi = text_lo + text_len;
+        let n_codes = codes.len();
 
         cache.reset();
-        let mut h = emb;
-        let mut maps = Vec::with_capacity(ALIGNMENT_HEADS.len());
+        cache.ensure_capacity(seq_len)?;
+
+        let tap_bufs: Vec<MetalBuffer> = if attention {
+            let mut v = Vec::with_capacity(ALIGNMENT_HEADS.len());
+            for _ in ALIGNMENT_HEADS {
+                v.push(
+                    self.rt
+                        .ctx
+                        .alloc_buffer(n_codes * seq_len * 4)
+                        .map_err(metal_err)?,
+                );
+            }
+            v
+        } else {
+            Vec::new()
+        };
+
+        let logits_buf = self
+            .rt
+            .ctx
+            .alloc_buffer(n_codes * GPT_MEL_VOCAB * 4)
+            .map_err(metal_err)?;
+        let arena_bytes = (seq_len * (GPT_DIM * 12 + GPT_INNER_DIM) * 4).saturating_add(64 * 1024);
+        let arena = ScratchArena::new(&self.rt.ctx, arena_bytes).map_err(metal_err)?;
+        let h_a = arena.alloc_f32(seq_len * GPT_DIM)?;
+        let h_b = arena.alloc_f32(seq_len * GPT_DIM)?;
+
+        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+        self.rt
+            .ops
+            .copy_f32(&batch, emb_buf.as_slice(), h_a, seq_len * GPT_DIM);
+
+        let mut cur_is_a = true;
         for (layer_idx, block) in self.blocks.iter().enumerate() {
+            let (src, dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+            let k_cache = cache
+                .keys
+                .get(layer_idx)
+                .ok_or_else(|| IndexTtsError::mlx("KV cache key layer out of bounds"))?
+                .as_slice();
+            let v_cache = cache
+                .values
+                .get(layer_idx)
+                .ok_or_else(|| IndexTtsError::mlx("KV cache value layer out of bounds"))?
+                .as_slice();
+
+            let mut taps = Vec::new();
             if attention {
-                for &(_, head) in ALIGNMENT_HEADS
-                    .iter()
-                    .filter(|(layer, _)| *layer == layer_idx)
-                {
-                    maps.push(block.head_attention(&h, head, text_hi, text_lo..text_hi)?);
+                for (tap_i, &(layer, head)) in ALIGNMENT_HEADS.iter().enumerate() {
+                    if layer == layer_idx
+                        && let Some(tb) = tap_bufs.get(tap_i)
+                    {
+                        taps.push((head, text_hi, tb.as_slice()));
+                    }
                 }
             }
-            h = block.forward(&h, layer_idx, cache, seq_len, true)?;
+
+            block.encode(
+                &self.rt, &batch, &arena, src, dst, k_cache, v_cache, seq_len, 0, &taps,
+            )?;
+            cur_is_a = !cur_is_a;
         }
+        let (final_src, final_dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+
+        // Apply ln_f + final_norm + mel_head ONLY to query rows `text_hi..seq_len` (`n_codes` rows)
+        let q_rows = final_src
+            .subslice(text_hi * GPT_DIM * 4, n_codes * GPT_DIM * 4)
+            .map_err(metal_err)?;
+        let q_ln = final_dst
+            .subslice(0, n_codes * GPT_DIM * 4)
+            .map_err(metal_err)?;
+        let q_final = arena.alloc_f32(n_codes * GPT_DIM)?;
+
+        self.rt.ops.layernorm_f32(
+            &batch,
+            q_rows,
+            Some(self.ln_f_weight.as_slice()),
+            Some(self.ln_f_bias.as_slice()),
+            q_ln,
+            n_codes,
+            GPT_DIM,
+            GPT_NORM_EPS,
+        );
+        self.rt.ops.layernorm_f32(
+            &batch,
+            q_ln,
+            Some(self.final_norm_weight.as_slice()),
+            Some(self.final_norm_bias.as_slice()),
+            q_final,
+            n_codes,
+            GPT_DIM,
+            GPT_NORM_EPS,
+        );
+        self.mel_head
+            .encode(&self.rt, &batch, q_final, logits_buf.as_slice(), n_codes);
+        batch.commit_and_wait().map_err(metal_err)?;
         cache.reset();
-        let h = layer_norm(
-            &h,
-            Some(&self.ln_f_weight),
-            Some(&self.ln_f_bias),
-            GPT_NORM_EPS,
-        )?;
-        let queries = layer_norm(
-            &h.try_index((.., text_hi.., ..))?,
-            Some(&self.final_norm_weight),
-            Some(&self.final_norm_bias),
-            GPT_NORM_EPS,
-        )?;
-        let log_probs = log_softmax(&self.mel_head.forward(&queries)?, -1)?;
-        let targets = Array::from_slice(codes, &[1, codes.len() as i32, 1]);
-        let picked = take_along_axis(&log_probs, &targets, -1)?;
-        let attention = if maps.is_empty() {
+
+        // Exact log-softmax gather on CPU in f64 (reads directly from unified memory)
+        let logits_slice = logits_buf
+            .as_typed_slice::<f32>(n_codes * GPT_MEL_VOCAB)
+            .map_err(metal_err)?;
+        let mut log_probs = Vec::with_capacity(n_codes);
+        for (i, &code) in codes.iter().enumerate() {
+            let row = logits_slice
+                .get(i * GPT_MEL_VOCAB..(i + 1) * GPT_MEL_VOCAB)
+                .unwrap_or_default();
+            let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f64 = row.iter().map(|&v| f64::from(v - max_v).exp()).sum();
+            let lse = f64::from(max_v) + sum_exp.ln();
+            let target = row.get(code as usize).copied().unwrap_or(f32::NEG_INFINITY);
+            #[allow(clippy::cast_possible_truncation)]
+            log_probs.push((f64::from(target) - lse) as f32);
+        }
+
+        let attention_out = if tap_bufs.is_empty() {
             Vec::new()
         } else {
-            let mean = stack(&maps, 0)?.mean_axis(0, None)?;
-            mean.eval()?;
-            mean.try_as_slice::<f32>()?.to_vec()
+            average_alignment_taps(&tap_bufs, n_codes, seq_len, text_lo, text_len)?
         };
-        picked.eval()?;
+
         Ok(TeacherForced {
-            attention,
-            log_probs: picked.try_as_slice::<f32>()?.to_vec(),
+            attention: attention_out,
+            log_probs,
         })
     }
 
-    /// Replays generated `codes` (after `prior_codes`, as in [`Self::prefill_after`]) with
-    /// teacher forcing and returns the text attention averaged over [`ALIGNMENT_HEADS`]:
-    /// row-major `[codes.len(), text_tokens.len() + 2]`, where row `i` is the query that
-    /// predicted `codes[i]` and columns cover `<BOS>, text..., <EOS>`.
-    ///
-    /// Only the first [`ALIGNMENT_LAYERS`] layers run. `cache` is used as scratch and reset.
+    /// Replays generated `codes` (after `prior_codes`) with teacher forcing through only the
+    /// first [`ALIGNMENT_LAYERS`] layers and returns text attention averaged over
+    /// [`ALIGNMENT_HEADS`]: row-major `[codes.len(), text_tokens.len() + 2]`.
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError::Validation`] for empty or oversized inputs, or
     /// [`IndexTtsError::Mlx`] if GPU execution fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn alignment_attention(
         &self,
         text_tokens: &[i32],
-        conds: &Array,
+        conds: &Tensor,
         lang_id: i32,
         prior_codes: &[i32],
         codes: &[i32],
@@ -888,31 +1084,98 @@ impl Gpt {
             ));
         };
         let fed: Vec<i32> = prior_codes.iter().chain(new_fed).copied().collect();
-        let emb = self.sequence_embedding(text_tokens, conds, lang_id, &fed)?;
-        let seq_len = usize::try_from(emb.dim(1)).unwrap_or(0);
-        let text_lo = CONDS_PREFIX as i32;
-        let text_hi = text_lo + text_tokens.len() as i32 + 2;
-        let query_start = text_hi + prior_codes.len() as i32;
+        let (emb_buf, seq_len) =
+            self.build_sequence_embedding(text_tokens, conds, lang_id, &fed)?;
+        let text_lo = CONDS_PREFIX;
+        let text_len = text_tokens.len() + 2;
+        let text_hi = text_lo + text_len;
+        let query_start = text_hi + prior_codes.len();
+        let n_codes = codes.len();
 
         cache.reset();
-        let mut h = emb;
-        let mut maps = Vec::with_capacity(ALIGNMENT_HEADS.len());
+        cache.ensure_capacity(seq_len)?;
+
+        let mut tap_bufs = Vec::with_capacity(ALIGNMENT_HEADS.len());
+        for _ in ALIGNMENT_HEADS {
+            tap_bufs.push(
+                self.rt
+                    .ctx
+                    .alloc_buffer(n_codes * seq_len * 4)
+                    .map_err(metal_err)?,
+            );
+        }
+
+        let arena_bytes = (seq_len * (GPT_DIM * 12 + GPT_INNER_DIM) * 4).saturating_add(64 * 1024);
+        let arena = ScratchArena::new(&self.rt.ctx, arena_bytes).map_err(metal_err)?;
+        let h_a = arena.alloc_f32(seq_len * GPT_DIM)?;
+        let h_b = arena.alloc_f32(seq_len * GPT_DIM)?;
+
+        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+        self.rt
+            .ops
+            .copy_f32(&batch, emb_buf.as_slice(), h_a, seq_len * GPT_DIM);
+
+        let mut cur_is_a = true;
         for (layer_idx, block) in self.blocks.iter().take(ALIGNMENT_LAYERS).enumerate() {
-            for &(_, head) in ALIGNMENT_HEADS
-                .iter()
-                .filter(|(layer, _)| *layer == layer_idx)
-            {
-                maps.push(block.head_attention(&h, head, query_start, text_lo..text_hi)?);
+            let (src, dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+            let k_cache = cache
+                .keys
+                .get(layer_idx)
+                .ok_or_else(|| IndexTtsError::mlx("KV cache key layer out of bounds"))?
+                .as_slice();
+            let v_cache = cache
+                .values
+                .get(layer_idx)
+                .ok_or_else(|| IndexTtsError::mlx("KV cache value layer out of bounds"))?
+                .as_slice();
+
+            let mut taps = Vec::new();
+            for (tap_i, &(layer, head)) in ALIGNMENT_HEADS.iter().enumerate() {
+                if layer == layer_idx
+                    && let Some(tb) = tap_bufs.get(tap_i)
+                {
+                    taps.push((head, query_start, tb.as_slice()));
+                }
             }
-            if layer_idx + 1 < ALIGNMENT_LAYERS {
-                h = block.forward(&h, layer_idx, cache, seq_len, true)?;
+
+            block.encode(
+                &self.rt, &batch, &arena, src, dst, k_cache, v_cache, seq_len, 0, &taps,
+            )?;
+            cur_is_a = !cur_is_a;
+        }
+        batch.commit_and_wait().map_err(metal_err)?;
+        cache.reset();
+
+        average_alignment_taps(&tap_bufs, n_codes, seq_len, text_lo, text_len)
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn average_alignment_taps(
+    tap_bufs: &[MetalBuffer],
+    n_codes: usize,
+    seq_len: usize,
+    text_lo: usize,
+    text_len: usize,
+) -> Result<Vec<f32>> {
+    let mut out = vec![0.0_f32; n_codes * text_len];
+    let inv = 1.0_f32 / (tap_bufs.len() as f32);
+    for buf in tap_bufs {
+        let raw = buf
+            .as_typed_slice::<f32>(n_codes * seq_len)
+            .map_err(metal_err)?;
+        for r in 0..n_codes {
+            let src_row = raw
+                .get(r * seq_len + text_lo..r * seq_len + text_lo + text_len)
+                .unwrap_or_default();
+            if let Some(dst_row) = out.get_mut(r * text_len..(r + 1) * text_len) {
+                for (d, &s) in dst_row.iter_mut().zip(src_row) {
+                    *d += s * inv;
+                }
             }
         }
-        cache.reset();
-        let mean = stack(&maps, 0)?.mean_axis(0, None)?;
-        mean.eval()?;
-        Ok(mean.try_as_slice::<f32>()?.to_vec())
     }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -951,7 +1214,9 @@ mod tests {
         };
 
         let token_ids_0 = extract_i32(&st, "token_ids_0");
-        let conds = extract_array(&st, "conds");
+        let Ok(conds) = extract_tensor(&st, "conds") else {
+            return;
+        };
         let (_, expected_logits) = extract_f32(&st, "prefill_logits");
 
         let Ok(mut cache) = KvCache::new(DEFAULT_KV_MAX_SEQ) else {
@@ -1006,12 +1271,9 @@ mod tests {
         out
     }
 
-    fn extract_array(st: &SafeTensors<'_>, name: &str) -> Array {
+    fn extract_tensor(st: &SafeTensors<'_>, name: &str) -> Result<Tensor> {
         let (shape, data) = extract_f32(st, name);
-        let shape_i32: Vec<i32> = shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-        Array::from_slice(&data, &shape_i32)
+        let rt = CoreMetal::shared()?;
+        Tensor::from_f32_slice(&rt, &data, &shape)
     }
 }

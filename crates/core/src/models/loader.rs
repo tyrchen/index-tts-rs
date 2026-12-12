@@ -6,9 +6,10 @@ use std::{
     env, fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use mlx_rs::Array;
+use index_tts_metal_runtime::MetalBuffer;
 use safetensors::{
     Dtype, SafeTensors,
     tensor::{Metadata, TensorView},
@@ -17,6 +18,7 @@ use safetensors::{
 use crate::{
     config::{DEFAULT_MODEL_REPO, validate_safe_file_path},
     error::{IndexTtsError, Result},
+    models::metal::{CoreMetal, WeightLinear, metal_err},
 };
 
 /// Expected output dimension of `spk_proj.npz` (`1280`).
@@ -118,7 +120,7 @@ impl ModelWeightKind {
     }
 }
 
-/// Decoded tensor data ready for MLX or CPU consumption.
+/// Decoded tensor data ready for native Apple Metal or CPU consumption.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum TensorStorage {
@@ -128,8 +130,12 @@ pub enum TensorStorage {
     U32(Vec<u32>),
     /// 32-bit signed integer elements (`I32`).
     I32(Vec<i32>),
-    /// Pre-materialized MLX unified-memory [`Array`] (avoids duplicate CPU heap copies).
-    Mlx(Array),
+    /// Pre-materialized unified-memory Metal FP32 buffer `(buf, num_elems)`.
+    MetalF32(Arc<MetalBuffer>, usize),
+    /// Pre-materialized unified-memory Metal U32 buffer `(buf, num_elems)`.
+    MetalU32(Arc<MetalBuffer>, usize),
+    /// Pre-materialized unified-memory Metal I32 buffer `(buf, num_elems)`.
+    MetalI32(Arc<MetalBuffer>, usize),
 }
 
 impl PartialEq for TensorStorage {
@@ -138,10 +144,14 @@ impl PartialEq for TensorStorage {
             (Self::F32(a), Self::F32(b)) => a == b,
             (Self::U32(a), Self::U32(b)) => a == b,
             (Self::I32(a), Self::I32(b)) => a == b,
-            (Self::Mlx(a), Self::Mlx(b)) => {
-                a.shape() == b.shape()
-                    && a.dtype() == b.dtype()
-                    && a.try_as_slice::<u8>().ok() == b.try_as_slice::<u8>().ok()
+            (Self::MetalF32(a, na), Self::MetalF32(b, nb)) => {
+                na == nb && a.as_typed_slice::<f32>(*na).ok() == b.as_typed_slice::<f32>(*nb).ok()
+            }
+            (Self::MetalU32(a, na), Self::MetalU32(b, nb)) => {
+                na == nb && a.as_typed_slice::<u32>(*na).ok() == b.as_typed_slice::<u32>(*nb).ok()
+            }
+            (Self::MetalI32(a, na), Self::MetalI32(b, nb)) => {
+                na == nb && a.as_typed_slice::<i32>(*na).ok() == b.as_typed_slice::<i32>(*nb).ok()
             }
             _ => false,
         }
@@ -169,10 +179,10 @@ impl LoadedTensor {
     pub fn as_f32(&self) -> Result<&[f32]> {
         match &self.storage {
             TensorStorage::F32(v) => Ok(v),
-            TensorStorage::Mlx(arr) => arr.try_as_slice::<f32>().map_err(|err| {
+            TensorStorage::MetalF32(buf, n) => buf.as_typed_slice::<f32>(*n).map_err(|err| {
                 IndexTtsError::weight_load(
                     &self.name,
-                    format!("expected F32 MLX array slice: {err}"),
+                    format!("expected F32 Metal buffer slice: {err}"),
                 )
             }),
             _ => Err(IndexTtsError::weight_load(
@@ -190,10 +200,10 @@ impl LoadedTensor {
     pub fn as_u32(&self) -> Result<&[u32]> {
         match &self.storage {
             TensorStorage::U32(v) => Ok(v),
-            TensorStorage::Mlx(arr) => arr.try_as_slice::<u32>().map_err(|err| {
+            TensorStorage::MetalU32(buf, n) => buf.as_typed_slice::<u32>(*n).map_err(|err| {
                 IndexTtsError::weight_load(
                     &self.name,
-                    format!("expected U32 MLX array slice: {err}"),
+                    format!("expected U32 Metal buffer slice: {err}"),
                 )
             }),
             _ => Err(IndexTtsError::weight_load(
@@ -203,79 +213,20 @@ impl LoadedTensor {
         }
     }
 
-    /// Converts this loaded tensor into an [`mlx_rs::Array`], validating element count and
-    /// dimension bounds.
+    /// Returns a unified-memory [`Arc<MetalBuffer>`] backing this tensor (zero-copy when already
+    /// materialized on Metal).
     ///
     /// # Errors
     ///
-    /// Returns [`IndexTtsError::WeightLoad`] if any dimension exceeds `i32::MAX` or the element
-    /// count does not match the product of `self.shape`.
-    pub fn to_mlx_array(&self) -> Result<Array> {
-        let mut shape_i32 = Vec::with_capacity(self.shape.len());
-        let mut expected_len = 1_usize;
-        for &dim in &self.shape {
-            let dim_i32 = i32::try_from(dim).map_err(|_| {
-                IndexTtsError::weight_load(&self.name, format!("dimension {dim} exceeds i32::MAX"))
-            })?;
-            shape_i32.push(dim_i32);
-            expected_len = expected_len.checked_mul(dim).ok_or_else(|| {
-                IndexTtsError::weight_load(&self.name, "shape product overflowed usize")
-            })?;
-        }
-
+    /// Returns [`IndexTtsError::WeightLoad`] on shape/storage mismatch or allocation failure.
+    pub fn to_metal_buffer(&self, rt: &CoreMetal) -> Result<Arc<MetalBuffer>> {
         match &self.storage {
-            TensorStorage::F32(v) => {
-                if v.len() != expected_len {
-                    return Err(IndexTtsError::weight_load(
-                        &self.name,
-                        format!(
-                            "F32 length {} does not match shape {:?} (expected {expected_len})",
-                            v.len(),
-                            self.shape
-                        ),
-                    ));
-                }
-                Ok(Array::from_slice(v, &shape_i32))
-            }
-            TensorStorage::U32(v) => {
-                if v.len() != expected_len {
-                    return Err(IndexTtsError::weight_load(
-                        &self.name,
-                        format!(
-                            "U32 length {} does not match shape {:?} (expected {expected_len})",
-                            v.len(),
-                            self.shape
-                        ),
-                    ));
-                }
-                Ok(Array::from_slice(v, &shape_i32))
-            }
-            TensorStorage::I32(v) => {
-                if v.len() != expected_len {
-                    return Err(IndexTtsError::weight_load(
-                        &self.name,
-                        format!(
-                            "I32 length {} does not match shape {:?} (expected {expected_len})",
-                            v.len(),
-                            self.shape
-                        ),
-                    ));
-                }
-                Ok(Array::from_slice(v, &shape_i32))
-            }
-            TensorStorage::Mlx(arr) => {
-                if arr.shape() != shape_i32 {
-                    return Err(IndexTtsError::weight_load(
-                        &self.name,
-                        format!(
-                            "MLX array shape {:?} does not match expected {:?}",
-                            arr.shape(),
-                            shape_i32
-                        ),
-                    ));
-                }
-                Ok(arr.clone())
-            }
+            TensorStorage::MetalF32(b, _)
+            | TensorStorage::MetalU32(b, _)
+            | TensorStorage::MetalI32(b, _) => Ok(Arc::clone(b)),
+            TensorStorage::F32(v) => Ok(Arc::new(rt.ctx.buffer_from_slice(v).map_err(metal_err)?)),
+            TensorStorage::U32(v) => Ok(Arc::new(rt.ctx.buffer_from_slice(v).map_err(metal_err)?)),
+            TensorStorage::I32(v) => Ok(Arc::new(rt.ctx.buffer_from_slice(v).map_err(metal_err)?)),
         }
     }
 }
@@ -296,27 +247,18 @@ pub struct FilteredWeights {
 }
 
 impl FilteredWeights {
-    /// Looks up a parameter tensor by name and converts it into an [`mlx_rs::Array`].
+    /// Looks up a parameter tensor by name, validates `expected_shape`, and returns its
+    /// unified-memory [`Arc<MetalBuffer>`].
     ///
     /// # Errors
     ///
-    /// Returns [`IndexTtsError::WeightLoad`] if the tensor is missing or invalid.
-    pub fn tensor_array(&self, name: &str) -> Result<Array> {
-        let tensor = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| IndexTtsError::weight_load(name, "missing required parameter tensor"))?;
-        tensor.to_mlx_array()
-    }
-
-    /// Looks up a parameter tensor by name, verifies its exact shape, and converts it into an
-    /// [`mlx_rs::Array`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IndexTtsError::WeightLoad`] if the tensor is missing, has a mismatched shape,
-    /// or fails conversion.
-    pub fn tensor_array_shaped(&self, name: &str, expected_shape: &[usize]) -> Result<Array> {
+    /// Returns [`IndexTtsError::WeightLoad`] if missing or shape mismatches.
+    pub fn tensor_metal_shaped(
+        &self,
+        name: &str,
+        expected_shape: &[usize],
+        rt: &CoreMetal,
+    ) -> Result<Arc<MetalBuffer>> {
         let tensor = self
             .tensors
             .get(name)
@@ -330,20 +272,80 @@ impl FilteredWeights {
                 ),
             ));
         }
-        tensor.to_mlx_array()
+        tensor.to_metal_buffer(rt)
     }
 
-    /// Looks up an auxiliary buffer tensor by name and converts it into an [`mlx_rs::Array`].
+    /// Looks up an auxiliary buffer tensor by name and returns its [`Arc<MetalBuffer>`].
     ///
     /// # Errors
     ///
-    /// Returns [`IndexTtsError::WeightLoad`] if the buffer is missing or invalid.
-    pub fn buffer_array(&self, name: &str) -> Result<Array> {
+    /// Returns [`IndexTtsError::WeightLoad`] if the buffer is missing.
+    pub fn buffer_metal(&self, name: &str, rt: &CoreMetal) -> Result<Arc<MetalBuffer>> {
         let tensor = self
             .buffers
             .get(name)
             .ok_or_else(|| IndexTtsError::weight_load(name, "missing required buffer tensor"))?;
-        tensor.to_mlx_array()
+        tensor.to_metal_buffer(rt)
+    }
+
+    /// Loads a linear projection (`{prefix}.weight` + optional `{prefix}.bias`), supporting both
+    /// dense FP32 and 8-bit MLX affine quantized (`{prefix}.scales` + `{prefix}.biases`) formats.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexTtsError::WeightLoad`] on missing tensors or shape mismatches.
+    pub fn weight_linear(
+        &self,
+        prefix: &str,
+        out_features: usize,
+        in_features: usize,
+        has_bias: bool,
+        rt: &CoreMetal,
+    ) -> Result<WeightLinear> {
+        let w_key = format!("{prefix}.weight");
+        let s_key = format!("{prefix}.scales");
+        let z_key = format!("{prefix}.biases");
+        let b_key = format!("{prefix}.bias");
+
+        let bias = if has_bias {
+            Some(self.tensor_metal_shaped(&b_key, &[out_features], rt)?)
+        } else {
+            None
+        };
+
+        if let (Some(scales_t), Some(zeros_t)) =
+            (self.tensors.get(&s_key), self.tensors.get(&z_key))
+        {
+            let wq = self.tensor_metal_shaped(&w_key, &[out_features, in_features / 4], rt)?;
+            let num_groups = scales_t.shape.get(1).copied().unwrap_or(0);
+            if num_groups == 0 || !in_features.is_multiple_of(num_groups) {
+                return Err(IndexTtsError::weight_load(
+                    &s_key,
+                    format!(
+                        "invalid quantized group count {num_groups} for in_features={in_features}"
+                    ),
+                ));
+            }
+            let scales = scales_t.to_metal_buffer(rt)?;
+            let zeros = zeros_t.to_metal_buffer(rt)?;
+            Ok(WeightLinear::Quantized {
+                wq,
+                scales,
+                zeros,
+                bias,
+                in_features,
+                out_features,
+                group_size: in_features / num_groups,
+            })
+        } else {
+            let weight = self.tensor_metal_shaped(&w_key, &[out_features, in_features], rt)?;
+            Ok(WeightLinear::Dense {
+                weight,
+                bias,
+                in_features,
+                out_features,
+            })
+        }
     }
 }
 
@@ -874,21 +876,18 @@ fn decode_and_transform_tensor(
 ) -> Result<LoadedTensor> {
     let artifact = kind.relative_path();
     let shape = view.shape().to_vec();
+    let rt = CoreMetal::shared()?;
 
     match view.dtype() {
         Dtype::F32 => {
             let (new_key, rule) = remap_key_and_transpose_rule(kind, raw_key, &shape);
             if rule == TransposeRule::None {
-                let arr = Array::try_from(view.clone()).map_err(|err| {
-                    IndexTtsError::weight_load(
-                        artifact,
-                        format!("failed to convert F32 tensor `{raw_key}` to MLX Array: {err}"),
-                    )
-                })?;
+                let numel = view.data().len() / 4;
+                let buf = rt.ctx.buffer_from_bytes(view.data()).map_err(metal_err)?;
                 return Ok(LoadedTensor {
                     name: new_key,
                     shape,
-                    storage: TensorStorage::Mlx(arr),
+                    storage: TensorStorage::MetalF32(Arc::new(buf), numel),
                 });
             }
 
@@ -899,32 +898,30 @@ fn decode_and_transform_tensor(
                 TransposeRule::Axes0231 => transpose_4d_0231(&shape, &values)?,
                 TransposeRule::None => (shape, values),
             };
-            let shape_i32: Vec<i32> = new_shape
-                .iter()
-                .map(|&d| {
-                    i32::try_from(d).map_err(|_| {
-                        IndexTtsError::weight_load(&new_key, format!("dim {d} exceeds i32::MAX"))
-                    })
-                })
-                .collect::<Result<Vec<i32>>>()?;
-            let arr = Array::from_slice(&transposed, &shape_i32);
+            let numel = transposed.len();
+            let buf = rt.ctx.buffer_from_slice(&transposed).map_err(metal_err)?;
             Ok(LoadedTensor {
                 name: new_key,
                 shape: new_shape,
-                storage: TensorStorage::Mlx(arr),
+                storage: TensorStorage::MetalF32(Arc::new(buf), numel),
             })
         }
-        Dtype::U32 | Dtype::I32 => {
-            let arr = Array::try_from(view.clone()).map_err(|err| {
-                IndexTtsError::weight_load(
-                    artifact,
-                    format!("failed to convert integer tensor `{raw_key}` to MLX Array: {err}"),
-                )
-            })?;
+        Dtype::U32 => {
+            let numel = view.data().len() / 4;
+            let buf = rt.ctx.buffer_from_bytes(view.data()).map_err(metal_err)?;
             Ok(LoadedTensor {
                 name: raw_key.to_owned(),
                 shape,
-                storage: TensorStorage::Mlx(arr),
+                storage: TensorStorage::MetalU32(Arc::new(buf), numel),
+            })
+        }
+        Dtype::I32 => {
+            let numel = view.data().len() / 4;
+            let buf = rt.ctx.buffer_from_bytes(view.data()).map_err(metal_err)?;
+            Ok(LoadedTensor {
+                name: raw_key.to_owned(),
+                shape,
+                storage: TensorStorage::MetalI32(Arc::new(buf), numel),
             })
         }
         other => Err(IndexTtsError::weight_load(

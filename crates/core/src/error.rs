@@ -6,7 +6,6 @@
 
 use std::{io, path::PathBuf};
 
-use mlx_rs::error::{AsSliceError, ConversionError, Exception};
 use thiserror::Error;
 
 /// Convenience result alias using [`IndexTtsError`].
@@ -228,24 +227,8 @@ impl IndexTtsError {
     }
 }
 
-impl From<Exception> for IndexTtsError {
-    fn from(err: Exception) -> Self {
-        Self::Mlx {
-            message: err.to_string(),
-        }
-    }
-}
-
-impl From<AsSliceError> for IndexTtsError {
-    fn from(err: AsSliceError) -> Self {
-        Self::Mlx {
-            message: err.to_string(),
-        }
-    }
-}
-
-impl From<ConversionError> for IndexTtsError {
-    fn from(err: ConversionError) -> Self {
+impl From<index_tts_metal_runtime::MetalError> for IndexTtsError {
+    fn from(err: index_tts_metal_runtime::MetalError) -> Self {
         Self::Mlx {
             message: err.to_string(),
         }
