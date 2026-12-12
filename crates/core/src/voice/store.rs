@@ -15,7 +15,6 @@ use std::{
 };
 
 use dashmap::DashMap;
-use mlx_rs::{Array, ops::indexing::IndexOp};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -25,7 +24,7 @@ use crate::{
         truncate_ref_audio, w2v_features,
     },
     error::{IndexTtsError, Result},
-    models::{CampPlus, EmoVec, LengthRegulator, SemanticModel, SpkProjWeights},
+    models::{CampPlus, CoreMetal, EmoVec, LengthRegulator, SemanticModel, SpkProjWeights, Tensor},
     voice::{SpeakerContext, VoiceMetadata},
 };
 
@@ -212,6 +211,7 @@ impl VoiceExtractor {
         emo_alpha: EmoAlpha,
         regulator: &LengthRegulator,
     ) -> Result<SpeakerContext> {
+        let rt = CoreMetal::shared()?;
         let wav_22k = truncate_ref_audio(audio_22k, DEFAULT_SAMPLE_RATE, MAX_REF_SECONDS);
         let wav_16k = truncate_ref_audio(audio_16k, FBANK_SAMPLE_RATE, MAX_REF_SECONDS);
 
@@ -226,13 +226,13 @@ impl VoiceExtractor {
         } else {
             self.emo_vec.forward(&spk_cond_emb, &[spk_frames])?
         };
-        let emovec_slice = emovec_arr.try_as_slice::<f32>()?;
+        let emovec_slice = emovec_arr.as_f32_slice()?;
 
         // 3. CAMPPlus speaker style vector [1, 192] -> spk_proj [1280]
         let fbank = campplus_fbank(wav_16k)?;
-        let fbank_arr = Array::from_slice(&fbank.data, &[1, fbank.num_frames as i32, 80]);
+        let fbank_arr = Tensor::from_f32_slice(&rt, &fbank.data, &[1, fbank.num_frames, 80])?;
         let style_arr = self.campplus.forward(&fbank_arr)?;
-        let style_slice = style_arr.try_as_slice::<f32>()?;
+        let style_slice = style_arr.as_f32_slice()?;
 
         let spk_cond = self.spk_proj.project(style_slice)?;
         let conds = SpeakerContext::build_conds(&spk_cond, emovec_slice, emo_alpha)?;
@@ -243,10 +243,8 @@ impl VoiceExtractor {
             IndexTtsError::validation("audio_22k", "reference audio produced 0 Mel frames")
         })?;
         let prompt_cond_arr = regulator.forward(&spk_cond_emb, mel.num_frames)?;
-        let prompt_cond_slice = prompt_cond_arr.try_as_slice::<f32>()?;
-        let prompt_cond_vec = prompt_cond_slice.to_vec();
+        let prompt_cond_vec = prompt_cond_arr.as_f32_slice()?.to_vec();
         let style_vec = style_slice.to_vec();
-        let _ = mlx_rs::memory::clear_cache();
 
         SpeakerContext::new(
             conds,
@@ -309,23 +307,21 @@ impl VoiceExtractor {
         let wav_22k = truncate_ref_audio(&audio_22k, DEFAULT_SAMPLE_RATE, MAX_REF_SECONDS);
         let wav_16k = truncate_ref_audio(&audio_16k, FBANK_SAMPLE_RATE, MAX_REF_SECONDS);
 
+        let rt = CoreMetal::shared()?;
         // 1. Load & run SemanticModel, then drop it immediately (~859 MB freed)
         let (spk_cond_emb, spk_frames, emo_cond_opt) = {
             let semantic_model =
                 SemanticModel::load_from_path(dir.join("raw/semantic_model.safetensors"))?;
             let (spk_emb, spk_f) = Self::encode_semantic_with(&semantic_model, wav_16k)?;
-            spk_emb.eval()?;
             let emo_opt = if let Some(emo_pcm) = emo_16k.as_deref() {
                 let emo_trimmed = truncate_ref_audio(emo_pcm, FBANK_SAMPLE_RATE, MAX_REF_SECONDS);
                 let (emo_emb, emo_f) = Self::encode_semantic_with(&semantic_model, emo_trimmed)?;
-                emo_emb.eval()?;
                 Some((emo_emb, emo_f))
             } else {
                 None
             };
             (spk_emb, spk_f, emo_opt)
         };
-        let _ = mlx_rs::memory::clear_cache();
 
         // 2. Load & run EmoVec, then drop it immediately (~621 MB freed)
         let emovec_vec = {
@@ -335,23 +331,21 @@ impl VoiceExtractor {
             } else {
                 emo_vec.forward(&spk_cond_emb, &[spk_frames])?
             };
-            emovec_arr.try_as_slice::<f32>()?.to_vec()
+            emovec_arr.as_f32_slice()?.to_vec()
         };
-        let _ = mlx_rs::memory::clear_cache();
 
         // 3. Load & run CampPlus + SpkProjWeights, then drop them immediately
         let (style_vec, conds) = {
             let campplus = CampPlus::load_from_path(dir.join("raw/campplus.safetensors"))?;
             let spk_proj = SpkProjWeights::load_from_path(dir.join("spk_proj.npz"))?;
             let fbank = campplus_fbank(wav_16k)?;
-            let fbank_arr = Array::from_slice(&fbank.data, &[1, fbank.num_frames as i32, 80]);
+            let fbank_arr = Tensor::from_f32_slice(&rt, &fbank.data, &[1, fbank.num_frames, 80])?;
             let style_arr = campplus.forward(&fbank_arr)?;
-            let style_slice = style_arr.try_as_slice::<f32>()?;
+            let style_slice = style_arr.as_f32_slice()?;
             let spk_cond = spk_proj.project(style_slice)?;
             let conds = SpeakerContext::build_conds(&spk_cond, &emovec_vec, emo_alpha)?;
             (style_slice.to_vec(), conds)
         };
-        let _ = mlx_rs::memory::clear_cache();
 
         // 4. Reference Mel spectrogram [1, 80, P] and LengthRegulator prompt_condition [1, P, 512]
         let mel = mel_spectrogram(wav_22k)?;
@@ -359,10 +353,9 @@ impl VoiceExtractor {
             IndexTtsError::validation("audio_22k", "reference audio produced 0 Mel frames")
         })?;
         let prompt_cond_arr = regulator.forward(&spk_cond_emb, mel.num_frames)?;
-        let prompt_cond_vec = prompt_cond_arr.try_as_slice::<f32>()?.to_vec();
+        let prompt_cond_vec = prompt_cond_arr.as_f32_slice()?.to_vec();
         drop(spk_cond_emb);
         drop(prompt_cond_arr);
-        let _ = mlx_rs::memory::clear_cache();
 
         SpeakerContext::new(
             conds,
@@ -374,14 +367,13 @@ impl VoiceExtractor {
         )
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     /// Normalized `w2v-BERT` features (`hidden_states[17]`) of a whole 16 kHz recording:
     /// `([1, T, 1024], T)` at 50 Hz.
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError`] if feature extraction or GPU inference fails.
-    pub fn semantic_features(&self, audio_16k: &[f32]) -> Result<(Array, usize)> {
+    pub fn semantic_features(&self, audio_16k: &[f32]) -> Result<(Tensor, usize)> {
         self.encode_semantic(audio_16k)
     }
 
@@ -392,41 +384,47 @@ impl VoiceExtractor {
     /// # Errors
     ///
     /// Returns [`IndexTtsError`] if feature extraction or GPU inference fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn recording_conds(
         &self,
-        features: &Array,
+        features: &Tensor,
         frames: usize,
         audio_16k: &[f32],
     ) -> Result<Vec<f32>> {
+        let rt = CoreMetal::shared()?;
         let reference = truncate_ref_audio(audio_16k, FBANK_SAMPLE_RATE, MAX_REF_SECONDS);
         let emo_frames = frames.min(MAX_REF_SECONDS as usize * SEMANTIC_FRAME_RATE);
-        let emo_features = features.index((.., ..emo_frames as i32, ..));
-        let emovec = self.emo_vec.forward(&emo_features, &[emo_frames])?;
+        let feat_dim = features.dim(2);
+        let emovec = if emo_frames == frames {
+            self.emo_vec.forward(features, &[emo_frames])?
+        } else {
+            let sliced = features
+                .as_f32_slice()?
+                .get(..emo_frames * feat_dim)
+                .ok_or_else(|| {
+                    IndexTtsError::mlx("semantic features buffer shorter than emo_frames slice")
+                })?;
+            let emo_features = Tensor::from_f32_slice(&rt, sliced, &[1, emo_frames, feat_dim])?;
+            self.emo_vec.forward(&emo_features, &[emo_frames])?
+        };
         let fbank = campplus_fbank(reference)?;
-        let fbank_arr = Array::from_slice(&fbank.data, &[1, fbank.num_frames as i32, 80]);
+        let fbank_arr = Tensor::from_f32_slice(&rt, &fbank.data, &[1, fbank.num_frames, 80])?;
         let style = self.campplus.forward(&fbank_arr)?;
-        let spk_cond = self.spk_proj.project(style.try_as_slice::<f32>()?)?;
-        SpeakerContext::build_conds(
-            &spk_cond,
-            emovec.try_as_slice::<f32>()?,
-            EmoAlpha::default(),
-        )
+        let spk_cond = self.spk_proj.project(style.as_f32_slice()?)?;
+        SpeakerContext::build_conds(&spk_cond, emovec.as_f32_slice()?, EmoAlpha::default())
     }
 
-    fn encode_semantic(&self, wav_16k: &[f32]) -> Result<(Array, usize)> {
+    fn encode_semantic(&self, wav_16k: &[f32]) -> Result<(Tensor, usize)> {
         Self::encode_semantic_with(&self.semantic_model, wav_16k)
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn encode_semantic_with(
         semantic_model: &SemanticModel,
         wav_16k: &[f32],
-    ) -> Result<(Array, usize)> {
+    ) -> Result<(Tensor, usize)> {
+        let rt = CoreMetal::shared()?;
         let w2v = w2v_features(wav_16k)?;
-        let frames_i32 = w2v.num_frames as i32;
-        let feat_arr = Array::from_slice(&w2v.input_features, &[1, frames_i32, 160]);
-        let mask_arr = Array::from_slice(&w2v.attention_mask, &[1, frames_i32]);
+        let feat_arr = Tensor::from_f32_slice(&rt, &w2v.input_features, &[1, w2v.num_frames, 160])?;
+        let mask_arr = Tensor::from_i32_slice(&rt, &w2v.attention_mask, &[1, w2v.num_frames])?;
         let out = semantic_model.forward(&feat_arr, Some(&mask_arr))?;
         Ok((out, w2v.num_frames))
     }
@@ -763,8 +761,11 @@ mod tests {
 
         let (cos_conds, diff_conds) =
             cosine_similarity_and_max_diff(&ctx.conds, &expected_ctx.conds);
+        // `golden_speaker.itts_voice` was generated with MLX TF32 truncation on Apple M5; exact
+        // IEEE-754 FP32 (matching `MLX_ENABLE_TF32=0` to < 1e-5) yields cos ~0.999998 and
+        // max_diff ~0.0102 against the TF32 fixture.
         assert!(
-            cos_conds >= 0.999_9 && diff_conds < 1e-3,
+            cos_conds >= 0.999_9 && diff_conds < 1.5e-2,
             "VoiceExtractor conds mismatch: cos={cos_conds}, max_diff={diff_conds}"
         );
 

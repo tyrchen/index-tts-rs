@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here.
 
+## 0.7.0
+
+- Replaced `mlx-rs` / `mlx-sys` completely with a zero-MLX native Apple Metal
+  compute runtime (`crates/metal-runtime`, built on `objc2-metal` and
+  `dispatch2`), eliminating C++ / CMake builds, the external `mlx.metallib`
+  runtime dependency, and the `paste` (`RUSTSEC-2024-0436`) advisory exception
+  (`clade:DES-437`, `clade:PLAN-102`).
+- Embedded multi-tier AOT-compiled Metal shader libraries (`metal2`, `metal3`,
+  and `metal4` with Apple M5 Neural Accelerator `matmul2d` kernels) with
+  automatic runtime hardware selection and `ITTS_METAL_TIER` override.
+- Migrated all 9 TTS models (`SemanticModel`, `EmoVec`, `CampPlus`,
+  `LengthRegulator`, `Gpt` 8-bit quantized autoregressive decoder, `Sampler`,
+  `SemanticCodec` / `SemanticEncoder`, `CfmDit` 25-step Euler solver, `BigVgan`
+  with fused Kaiser-Sinc SnakeBeta, plus `BandwidthExtender`) and all 3 GPU ASR
+  models (`SenseVoice`, `Paraformer`, `FsmnVad`) to single-`CommandBatch`
+  `ScratchArena` execution while keeping `#![forbid(unsafe_code)]` across
+  `core`, `asr`, `director`, `service`, `server`, and `cli`.
+- Upgraded `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`,
+  `RUSTSEC-2026-0659`).
+
 ## 0.6.3
 
 - Fixed `itts align` failing on Apple Silicon when MLX's JIT metallib omits the

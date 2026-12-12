@@ -9,6 +9,7 @@ mod convnext;
 pub mod emo;
 pub mod gpt;
 pub mod loader;
+pub mod metal;
 pub mod regulator;
 pub mod sampler;
 pub mod semantic;
@@ -49,6 +50,7 @@ pub use loader::{
     ModelWeightKind, REQUIRED_MODEL_FILES, SEMANTIC_ACTIVE_LAYERS, SPK_PROJ_IN_DIM,
     SPK_PROJ_OUT_DIM, SafeTensorsLoader, SpkProjWeights, resolve_hifi_weights, resolve_model_dir,
 };
+pub use metal::{CoreMetal, Tensor};
 pub use regulator::{
     LR_CHANNELS, LR_IN_CHANNELS, LR_NORM_EPS, LR_NUM_BLOCKS, LengthRegulator,
     nearest_expand_indices,

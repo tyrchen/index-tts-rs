@@ -4,14 +4,15 @@
 
 use std::cmp::Ordering;
 
-use mlx_rs::Array;
-
 use crate::{
     config::SamplingParams,
     error::{IndexTtsError, Result},
-    models::gpt::{
-        GPT_MEL_POS_LEN, GPT_MEL_VOCAB, Gpt, KvCache, START_MEL_TOKEN, STOP_MEL_TOKEN,
-        STOP_TEXT_TOKEN,
+    models::{
+        Tensor,
+        gpt::{
+            GPT_MEL_POS_LEN, GPT_MEL_VOCAB, Gpt, KvCache, START_MEL_TOKEN, STOP_MEL_TOKEN,
+            STOP_TEXT_TOKEN,
+        },
     },
 };
 
@@ -289,7 +290,7 @@ pub struct CodePrompt<'a> {
     /// Text token IDs (language prefix included).
     pub text_tokens: &'a [i32],
     /// `[1, 3, 1280]` speaker/emotion conditioning.
-    pub conds: &'a Array,
+    pub conds: &'a Tensor,
     /// Language token ID.
     pub lang_id: i32,
     /// Codes already spoken for the beginning of `text_tokens`; generation continues after
@@ -309,7 +310,7 @@ pub struct CodePrompt<'a> {
 pub fn generate_codes(
     gpt: &Gpt,
     text_tokens: &[i32],
-    conds: &Array,
+    conds: &Tensor,
     lang_id: i32,
     cache: &mut KvCache,
     params: &SamplingParams,
@@ -505,7 +506,9 @@ mod tests {
         };
 
         let token_ids_0 = extract_i32(&st, "token_ids_0");
-        let conds = extract_array(&st, "conds");
+        let Ok(conds) = extract_tensor(&st, "conds") else {
+            return;
+        };
         let expected_codes = extract_i32(&st, "greedy_codes");
 
         let Ok(mut cache) = KvCache::new(DEFAULT_KV_MAX_SEQ) else {
@@ -557,12 +560,9 @@ mod tests {
         out
     }
 
-    fn extract_array(st: &SafeTensors<'_>, name: &str) -> Array {
+    fn extract_tensor(st: &SafeTensors<'_>, name: &str) -> Result<Tensor> {
         let (shape, data) = extract_f32(st, name);
-        let shape_i32: Vec<i32> = shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-        Array::from_slice(&data, &shape_i32)
+        let rt = crate::models::CoreMetal::shared()?;
+        Tensor::from_f32_slice(&rt, &data, &shape)
     }
 }

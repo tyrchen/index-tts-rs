@@ -1,22 +1,21 @@
-//! `BigVGANv2` neural vocoder (`raw/bigvgan.safetensors`) with anti-aliased `SnakeBeta`
-//! activations, deduplicated Kaiser-Sinc filters, phase-decomposed `ConvTranspose1d`, and
-//! 16-channel-aligned `F32` Metal convolution kernels.
+//! `BigVGANv2` neural vocoder (`raw/bigvgan.safetensors`) running on native Apple Metal
+//! with fused anti-aliased `Kaiser-Sinc + SnakeBeta` kernels and direct FP32
+//! `ConvTranspose1d` / `Conv1d` (no MLX phase-decomposition or 16-channel padding workarounds).
 //!
 //! Converts `[B, 80, T_mel]` Mel spectrograms into `[B, 1, 256 * T_mel]` (or `[256 * T_mel]`)
 //! 22.05 kHz audio waveforms.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use mlx_rs::{
-    Array, array,
-    ops::{
-        PadMode, broadcast_to, clip, concatenate, conv1d, indexing::TryIndexOp, pad, sin, zeros,
-    },
+use index_tts_metal_runtime::{
+    BufferSlice, CommandBatch, MetalBuffer, ScratchArena, ops::BinaryOp,
 };
 
 use crate::{
     error::{IndexTtsError, Result},
-    models::{FilteredWeights, ModelWeightKind, SafeTensorsLoader},
+    models::{
+        CoreMetal, FilteredWeights, ModelWeightKind, SafeTensorsLoader, Tensor, metal::metal_err,
+    },
 };
 
 /// Input Mel channel count (`80`).
@@ -38,169 +37,39 @@ pub const BIGVGAN_HOP_LENGTH: usize = 256;
 
 const SNAKE_EPS: f32 = 1e-9;
 
-/// `Conv1d` wrapper that pads channel dimensions to a multiple of 16 so MLX's Metal backend
-/// accumulates in full `F32` precision instead of falling back to reduced precision on odd
-/// channel counts (e.g. `C=24`, `C=80`, `C=1`).
 #[derive(Debug, Clone)]
-struct Conv1dF32 {
-    weight_padded: Array,
-    bias: Option<Array>,
-    out_channels: i32,
-    pad_in: i32,
-    pad_out: i32,
-    stride: i32,
+struct Conv1dLayer {
+    weight: Arc<MetalBuffer>,
+    bias: Option<Arc<MetalBuffer>>,
+    c_in: usize,
+    c_out: usize,
+    kernel_size: usize,
     padding: i32,
-    dilation: i32,
+    dilation: usize,
 }
 
-impl Conv1dF32 {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn new(
-        weight: Array,
-        bias: Option<Array>,
-        stride: i32,
-        padding: i32,
-        dilation: i32,
-    ) -> Result<Self> {
-        let co = weight.dim(0);
-        let k = weight.dim(1);
-        let ci = weight.dim(2);
-        let pad_in = (16 - (ci % 16)) % 16;
-        let pad_out = (16 - (co % 16)) % 16;
-
-        let mut weight_padded = weight;
-        if pad_in > 0 {
-            let z = zeros::<f32>(&[co, k, pad_in])?;
-            weight_padded = concatenate(&[&weight_padded, &z], 2)?;
-        }
-        if pad_out > 0 {
-            let z = zeros::<f32>(&[pad_out, k, ci + pad_in])?;
-            weight_padded = concatenate(&[&weight_padded, &z], 0)?;
-        }
-        weight_padded.eval()?;
-
-        Ok(Self {
-            weight_padded,
-            bias,
-            out_channels: co,
-            pad_in,
-            pad_out,
-            stride,
-            padding,
-            dilation,
-        })
-    }
-
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let x_in = if self.pad_in > 0 {
-            pad(
-                x,
-                &[(0, 0), (0, 0), (0, self.pad_in)],
-                None,
-                PadMode::Constant,
-            )?
-        } else {
-            x.clone()
-        };
-
-        let mut y = conv1d(
-            &x_in,
-            &self.weight_padded,
-            self.stride,
-            self.padding,
-            self.dilation,
-            1,
-        )?;
-        if self.pad_out > 0 {
-            y = y.try_index((.., .., ..self.out_channels))?;
-        }
-        if let Some(bias) = &self.bias {
-            y = y.add(bias)?;
-        }
-        Ok(y)
-    }
-}
-
-/// Phase-decomposed `ConvTranspose1d` evaluated via `stride` stride-1 [`Conv1dF32`] phase
-/// convolutions.
 #[derive(Debug, Clone)]
-struct ConvTranspose1d {
-    phases: Vec<(i32, i32, Conv1dF32)>,
-    bias: Array,
-    stride: i32,
-    out_channels: i32,
+struct ConvTranspose1dLayer {
+    weight: Arc<MetalBuffer>,
+    bias: Arc<MetalBuffer>,
+    c_in: usize,
+    c_out: usize,
+    kernel_size: usize,
+    stride: usize,
+    left_skip: usize,
 }
 
-impl ConvTranspose1d {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn new(weight: &Array, bias: Array, kernel_size: usize, stride: usize) -> Result<Self> {
-        let s = stride as i32;
-        let k = kernel_size as i32;
-        let p_pad = (k - s) / 2;
-        let out_channels = weight.dim(0);
-
-        let mut phases = Vec::with_capacity(stride);
-        for p in 0..s {
-            let r = (p + p_pad) % s;
-            let q = (p + p_pad - r) / s;
-            let mut ks: Vec<i32> = (r..k).step_by(stride).collect();
-            ks.reverse();
-            let ks_len = i32::try_from(ks.len()).unwrap_or(0);
-            let left = ks_len - 1 - q;
-            let right = q;
-            let ks_arr = Array::from_slice(&ks, &[ks_len]);
-            let hp = weight.take_axis(&ks_arr, 1)?;
-            let phase_conv = Conv1dF32::new(hp, None, 1, 0, 1)?;
-            phases.push((left, right, phase_conv));
-        }
-
-        Ok(Self {
-            phases,
-            bias,
-            stride: s,
-            out_channels,
-        })
-    }
-
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let b = x.dim(0);
-        let t = x.dim(1);
-
-        let mut outs = Vec::with_capacity(self.phases.len());
-        for (left, right, phase_conv) in &self.phases {
-            let xp = pad(
-                x,
-                &[(0, 0), (*left, *right), (0, 0)],
-                None,
-                PadMode::Constant,
-            )?;
-            let y_p = phase_conv
-                .forward(&xp)?
-                .reshape(&[b, t, 1, self.out_channels])?;
-            outs.push(y_p);
-        }
-
-        let refs: Vec<&Array> = outs.iter().collect();
-        let stacked = concatenate(&refs, 2)?.reshape(&[b, t * self.stride, self.out_channels])?;
-        Ok(stacked.add(&self.bias)?)
-    }
-}
-
-/// Precomputed 2x Kaiser-Sinc anti-aliased upsampling (`w_up_even`, `w_up_odd` 6-tap polyphase
-/// filters) and downsampling (`w_dn` 12-tap filter) depthwise filters for a given channel count
-/// `C`.
+/// Shared 12-tap Kaiser-Sinc filter buffers reused across every stage and channel count.
 #[derive(Debug, Clone)]
-struct KaiserResampleFilters {
-    channels: i32,
-    w_up_even: Array,
-    w_up_odd: Array,
-    w_dn: Array,
+#[allow(clippy::struct_field_names)]
+struct SharedKaiserFilters {
+    w_up_even: Arc<MetalBuffer>,
+    w_up_odd: Arc<MetalBuffer>,
+    w_dn: Arc<MetalBuffer>,
 }
 
-impl KaiserResampleFilters {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn new(base_filter_12: &[f32], channels: usize) -> Result<Self> {
-        let c_i32 = channels as i32;
+impl SharedKaiserFilters {
+    fn new(rt: &CoreMetal, base_filter_12: &[f32]) -> Result<Self> {
         let half_len = BIGVGAN_FILTER_LEN / 2;
         let mut up_12 = [0.0_f32; BIGVGAN_FILTER_LEN];
         for (dst, &src) in up_12.iter_mut().zip(base_filter_12.iter().rev()) {
@@ -220,84 +89,115 @@ impl KaiserResampleFilters {
                 *slot = od;
             }
         }
-        let w_up_even_1 = Array::from_slice(&up_even, &[1, half_len as i32, 1]);
-        let w_up_odd_1 = Array::from_slice(&up_odd, &[1, half_len as i32, 1]);
-        let w_dn_1 = Array::from_slice(base_filter_12, &[1, BIGVGAN_FILTER_LEN as i32, 1]);
-
-        let w_up_even = broadcast_to(&w_up_even_1, &[c_i32, half_len as i32, 1])?.contiguous()?;
-        let w_up_odd = broadcast_to(&w_up_odd_1, &[c_i32, half_len as i32, 1])?.contiguous()?;
-        let w_dn = broadcast_to(&w_dn_1, &[c_i32, BIGVGAN_FILTER_LEN as i32, 1])?.contiguous()?;
-        w_up_even.eval()?;
-        w_up_odd.eval()?;
-        w_dn.eval()?;
-
         Ok(Self {
-            channels: c_i32,
-            w_up_even,
-            w_up_odd,
-            w_dn,
+            w_up_even: Arc::new(rt.ctx.buffer_from_slice(&up_even).map_err(metal_err)?),
+            w_up_odd: Arc::new(rt.ctx.buffer_from_slice(&up_odd).map_err(metal_err)?),
+            w_dn: Arc::new(
+                rt.ctx
+                    .buffer_from_slice(base_filter_12)
+                    .map_err(metal_err)?,
+            ),
         })
-    }
-
-    fn upsample_2x(&self, x: &Array) -> Result<Array> {
-        let batch = x.dim(0);
-        let time = x.dim(1);
-        let channels = self.channels;
-
-        let xp = pad(x, &[(0, 0), (3, 3), (0, 0)], None, PadMode::Edge)?;
-        let xp_even = xp.try_index((.., ..(time + 5), ..))?;
-        let xp_odd = xp.try_index((.., 1..(time + 6), ..))?;
-
-        let y_even = conv1d(&xp_even, &self.w_up_even, 1, 0, 1, channels)?
-            .reshape(&[batch, time, 1, channels])?;
-        let y_odd = conv1d(&xp_odd, &self.w_up_odd, 1, 0, 1, channels)?
-            .reshape(&[batch, time, 1, channels])?;
-
-        Ok(concatenate(&[&y_even, &y_odd], 2)?.reshape(&[batch, 2 * time, channels])?)
-    }
-
-    fn downsample_2x(&self, x: &Array) -> Result<Array> {
-        let xp = pad(x, &[(0, 0), (5, 6), (0, 0)], None, PadMode::Edge)?;
-        Ok(conv1d(&xp, &self.w_dn, 2, 0, 1, self.channels)?)
     }
 }
 
-/// Anti-aliased `Activation1d(SnakeBeta)`: 2x Kaiser-Sinc upsample -> `SnakeBeta` -> 2x
+/// Anti-aliased `Activation1d(SnakeBeta)`: fused 2x Kaiser-Sinc upsample + `SnakeBeta` -> 2x
 /// Kaiser-Sinc downsample.
 #[derive(Debug, Clone)]
 struct Activation1d {
-    exp_alpha: Array,
-    inv_beta: Array,
+    exp_alpha: Arc<MetalBuffer>,
+    inv_beta: Arc<MetalBuffer>,
+    channels: usize,
 }
 
 impl Activation1d {
-    fn from_weights(weights: &FilteredWeights, prefix: &str, channels: usize) -> Result<Self> {
-        let alpha = weights.tensor_array_shaped(&format!("{prefix}.act.alpha"), &[channels])?;
-        let beta = weights.tensor_array_shaped(&format!("{prefix}.act.beta"), &[channels])?;
-        let exp_alpha = alpha.exp()?;
-        let inv_beta = array!(1.0_f32).divide(&beta.exp()?.add(&array!(SNAKE_EPS))?)?;
-        exp_alpha.eval()?;
-        inv_beta.eval()?;
+    fn from_weights(
+        weights: &FilteredWeights,
+        prefix: &str,
+        channels: usize,
+        rt: &CoreMetal,
+    ) -> Result<Self> {
+        let alpha_t = weights
+            .tensors
+            .get(&format!("{prefix}.act.alpha"))
+            .ok_or_else(|| {
+                IndexTtsError::weight_load(format!("{prefix}.act.alpha"), "missing alpha")
+            })?;
+        let beta_t = weights
+            .tensors
+            .get(&format!("{prefix}.act.beta"))
+            .ok_or_else(|| {
+                IndexTtsError::weight_load(format!("{prefix}.act.beta"), "missing beta")
+            })?;
+        if alpha_t.shape != [channels] || beta_t.shape != [channels] {
+            return Err(IndexTtsError::weight_load(
+                format!("{prefix}.act"),
+                format!(
+                    "expected [{channels}], got {:?} / {:?}",
+                    alpha_t.shape, beta_t.shape
+                ),
+            ));
+        }
+        let exp_alpha_vals: Vec<f32> = alpha_t.as_f32()?.iter().map(|&v| v.exp()).collect();
+        let inv_beta_vals: Vec<f32> = beta_t
+            .as_f32()?
+            .iter()
+            .map(|&v| 1.0_f32 / (v.exp() + SNAKE_EPS))
+            .collect();
         Ok(Self {
-            exp_alpha,
-            inv_beta,
+            exp_alpha: Arc::new(
+                rt.ctx
+                    .buffer_from_slice(&exp_alpha_vals)
+                    .map_err(metal_err)?,
+            ),
+            inv_beta: Arc::new(
+                rt.ctx
+                    .buffer_from_slice(&inv_beta_vals)
+                    .map_err(metal_err)?,
+            ),
+            channels,
         })
     }
 
-    fn forward(&self, x: &Array, resample: &KaiserResampleFilters) -> Result<Array> {
-        let x_up = resample.upsample_2x(x)?;
-        let sin_xa = sin(&x_up.multiply(&self.exp_alpha)?)?;
-        let sin_sq = sin_xa.square()?;
-        let activated = x_up.add(&sin_sq.multiply(&self.inv_beta)?)?;
-        resample.downsample_2x(&activated)
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        filters: &SharedKaiserFilters,
+        x: BufferSlice<'_>,
+        up_scratch: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        b: usize,
+        t: usize,
+    ) {
+        rt.audio.kaiser_upsample_2x_snake_f32(
+            batch,
+            x,
+            filters.w_up_even.as_slice(),
+            filters.w_up_odd.as_slice(),
+            self.exp_alpha.as_slice(),
+            self.inv_beta.as_slice(),
+            up_scratch,
+            b,
+            t,
+            self.channels,
+        );
+        rt.audio.kaiser_downsample_2x_f32(
+            batch,
+            up_scratch,
+            filters.w_dn.as_slice(),
+            dst,
+            b,
+            t,
+            self.channels,
+        );
     }
 }
 
-/// Single `AMPBlock1` residual block with 3 dilated `(Activation1d + Conv1d, Activation1d +
-/// Conv1d)` branches.
 #[derive(Debug, Clone)]
 struct AmpBlock1 {
-    branches: Vec<(Activation1d, Conv1dF32, Activation1d, Conv1dF32)>,
+    branches: Vec<(Activation1d, Conv1dLayer, Activation1d, Conv1dLayer)>,
 }
 
 impl AmpBlock1 {
@@ -307,6 +207,7 @@ impl AmpBlock1 {
         prefix: &str,
         channels: usize,
         kernel_size: usize,
+        rt: &CoreMetal,
     ) -> Result<Self> {
         let k_i32 = kernel_size as i32;
         let mut branches = Vec::with_capacity(BIGVGAN_RES_DILATIONS.len());
@@ -319,27 +220,49 @@ impl AmpBlock1 {
                 weights,
                 &format!("{prefix}.activations.{}", 2 * idx),
                 channels,
+                rt,
             )?;
-            let c1_w = weights.tensor_array_shaped(
-                &format!("{prefix}.convs1.{idx}.weight"),
-                &[channels, kernel_size, channels],
-            )?;
-            let c1_b =
-                weights.tensor_array_shaped(&format!("{prefix}.convs1.{idx}.bias"), &[channels])?;
-            let conv1 = Conv1dF32::new(c1_w, Some(c1_b), 1, pad_d, d_i32)?;
+            let conv1 = Conv1dLayer {
+                weight: weights.tensor_metal_shaped(
+                    &format!("{prefix}.convs1.{idx}.weight"),
+                    &[channels, kernel_size, channels],
+                    rt,
+                )?,
+                bias: Some(weights.tensor_metal_shaped(
+                    &format!("{prefix}.convs1.{idx}.bias"),
+                    &[channels],
+                    rt,
+                )?),
+                c_in: channels,
+                c_out: channels,
+                kernel_size,
+                padding: pad_d,
+                dilation: dil,
+            };
 
             let act2 = Activation1d::from_weights(
                 weights,
                 &format!("{prefix}.activations.{}", 2 * idx + 1),
                 channels,
+                rt,
             )?;
-            let c2_w = weights.tensor_array_shaped(
-                &format!("{prefix}.convs2.{idx}.weight"),
-                &[channels, kernel_size, channels],
-            )?;
-            let c2_b =
-                weights.tensor_array_shaped(&format!("{prefix}.convs2.{idx}.bias"), &[channels])?;
-            let conv2 = Conv1dF32::new(c2_w, Some(c2_b), 1, pad_1, 1)?;
+            let conv2 = Conv1dLayer {
+                weight: weights.tensor_metal_shaped(
+                    &format!("{prefix}.convs2.{idx}.weight"),
+                    &[channels, kernel_size, channels],
+                    rt,
+                )?,
+                bias: Some(weights.tensor_metal_shaped(
+                    &format!("{prefix}.convs2.{idx}.bias"),
+                    &[channels],
+                    rt,
+                )?),
+                c_in: channels,
+                c_out: channels,
+                kernel_size,
+                padding: pad_1,
+                dilation: 1,
+            };
 
             branches.push((act1, conv1, act2, conv2));
         }
@@ -347,35 +270,81 @@ impl AmpBlock1 {
         Ok(Self { branches })
     }
 
-    fn forward(&self, x: &Array, resample: &KaiserResampleFilters) -> Result<Array> {
-        let mut h = x.clone();
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        filters: &SharedKaiserFilters,
+        x_in: BufferSlice<'_>,
+        h_buf: BufferSlice<'_>,
+        xt_a: BufferSlice<'_>,
+        xt_b: BufferSlice<'_>,
+        up_scratch: BufferSlice<'_>,
+        b: usize,
+        t: usize,
+        channels: usize,
+    ) {
+        let count = b * t * channels;
+        rt.ops.copy_f32(batch, x_in, h_buf, count);
         for (act1, conv1, act2, conv2) in &self.branches {
-            let xt = act1.forward(&h, resample)?;
-            let xt = conv1.forward(&xt)?;
-            let xt = act2.forward(&xt, resample)?;
-            let xt = conv2.forward(&xt)?;
-            h = h.add(&xt)?;
+            act1.encode(rt, batch, filters, h_buf, up_scratch, xt_a, b, t);
+            rt.audio.conv1d_f32(
+                batch,
+                xt_a,
+                conv1.weight.as_slice(),
+                conv1.bias.as_deref().map(MetalBuffer::as_slice),
+                xt_b,
+                b,
+                t,
+                t,
+                conv1.c_in,
+                conv1.c_out,
+                conv1.kernel_size,
+                1,
+                conv1.dilation,
+                conv1.padding,
+                1,
+            );
+            act2.encode(rt, batch, filters, xt_b, up_scratch, xt_a, b, t);
+            rt.audio.conv1d_f32(
+                batch,
+                xt_a,
+                conv2.weight.as_slice(),
+                conv2.bias.as_deref().map(MetalBuffer::as_slice),
+                xt_b,
+                b,
+                t,
+                t,
+                conv2.c_in,
+                conv2.c_out,
+                conv2.kernel_size,
+                1,
+                conv2.dilation,
+                conv2.padding,
+                1,
+            );
+            rt.ops
+                .binary_f32(batch, h_buf, xt_b, h_buf, count, BinaryOp::Add, 1.0);
         }
-        Ok(h)
     }
 }
 
 #[derive(Debug, Clone)]
 struct UpsampleStage {
-    up: ConvTranspose1d,
-    resample: KaiserResampleFilters,
+    up: ConvTranspose1dLayer,
     resblocks: Vec<AmpBlock1>,
 }
 
-/// `BigVGANv2` neural vocoder (`raw/bigvgan.safetensors`).
+/// `BigVGANv2` neural vocoder (`raw/bigvgan.safetensors`) running on native Apple Metal.
 #[derive(Debug, Clone)]
 pub struct BigVgan {
-    conv_pre: Conv1dF32,
+    rt: Arc<CoreMetal>,
+    filters: SharedKaiserFilters,
+    conv_pre: Conv1dLayer,
     stages: Vec<UpsampleStage>,
     act_post: Activation1d,
-    post_resample: KaiserResampleFilters,
-    conv_post: Conv1dF32,
-    inv_num_kernels: Array,
+    conv_post: Conv1dLayer,
 }
 
 impl BigVgan {
@@ -385,26 +354,8 @@ impl BigVgan {
     ///
     /// Returns [`IndexTtsError::WeightLoad`] if any required tensor or Kaiser-Sinc buffer is
     /// missing or malformed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use index_tts_rs_core::models::{
-    ///     BigVgan, ModelWeightKind, SafeTensorsLoader, resolve_model_dir,
-    /// };
-    ///
-    /// if let Ok(dir) = resolve_model_dir(None, "yunfengwang/IndexTTS-2.5-mlx") {
-    ///     let weights = SafeTensorsLoader::load_from_path(
-    ///         ModelWeightKind::BigVgan,
-    ///         dir.join("raw/bigvgan.safetensors"),
-    ///     )?;
-    ///     let vocoder = BigVgan::from_weights(&weights)?;
-    ///     assert_eq!(vocoder.num_stages(), 6);
-    /// }
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
-    #[allow(clippy::cast_precision_loss)]
     pub fn from_weights(weights: &FilteredWeights) -> Result<Self> {
+        let rt = CoreMetal::shared()?;
         let filter_tensor = weights.buffers.get("_kaiser_sinc_filter").ok_or_else(|| {
             IndexTtsError::weight_load(
                 "raw/bigvgan.safetensors",
@@ -422,13 +373,21 @@ impl BigVgan {
                 ),
             ));
         }
+        let filters = SharedKaiserFilters::new(&rt, filter_slice)?;
 
-        let pre_w = weights.tensor_array_shaped(
-            "conv_pre.weight",
-            &[BIGVGAN_UP_INIT_CH, 7, BIGVGAN_NUM_MELS],
-        )?;
-        let pre_b = weights.tensor_array_shaped("conv_pre.bias", &[BIGVGAN_UP_INIT_CH])?;
-        let conv_pre = Conv1dF32::new(pre_w, Some(pre_b), 1, 3, 1)?;
+        let conv_pre = Conv1dLayer {
+            weight: weights.tensor_metal_shaped(
+                "conv_pre.weight",
+                &[BIGVGAN_UP_INIT_CH, 7, BIGVGAN_NUM_MELS],
+                &rt,
+            )?,
+            bias: Some(weights.tensor_metal_shaped("conv_pre.bias", &[BIGVGAN_UP_INIT_CH], &rt)?),
+            c_in: BIGVGAN_NUM_MELS,
+            c_out: BIGVGAN_UP_INIT_CH,
+            kernel_size: 7,
+            padding: 3,
+            dilation: 1,
+        };
 
         let mut stages = Vec::with_capacity(BIGVGAN_UP_RATES.len());
         let mut ch = BIGVGAN_UP_INIT_CH;
@@ -438,51 +397,63 @@ impl BigVgan {
             .enumerate()
         {
             let ch_out = ch / 2;
-            let up_w = weights
-                .tensor_array_shaped(&format!("ups.{stage_idx}.weight"), &[ch_out, up_k, ch])?;
-            let up_b = weights.tensor_array_shaped(&format!("ups.{stage_idx}.bias"), &[ch_out])?;
-            let up = ConvTranspose1d::new(&up_w, up_b, up_k, rate)?;
-            let resample = KaiserResampleFilters::new(filter_slice, ch_out)?;
+            let up = ConvTranspose1dLayer {
+                weight: weights.tensor_metal_shaped(
+                    &format!("ups.{stage_idx}.weight"),
+                    &[ch_out, up_k, ch],
+                    &rt,
+                )?,
+                bias: weights.tensor_metal_shaped(
+                    &format!("ups.{stage_idx}.bias"),
+                    &[ch_out],
+                    &rt,
+                )?,
+                c_in: ch,
+                c_out: ch_out,
+                kernel_size: up_k,
+                stride: rate,
+                left_skip: (up_k - rate) / 2,
+            };
 
             let mut resblocks = Vec::with_capacity(BIGVGAN_RES_KERNELS.len());
             for (k_idx, &res_k) in BIGVGAN_RES_KERNELS.iter().enumerate() {
                 let rb_idx = stage_idx * BIGVGAN_RES_KERNELS.len() + k_idx;
-                let block = AmpBlock1::from_weights(
+                resblocks.push(AmpBlock1::from_weights(
                     weights,
                     &format!("resblocks.{rb_idx}"),
                     ch_out,
                     res_k,
-                )?;
-                resblocks.push(block);
+                    &rt,
+                )?);
             }
 
-            stages.push(UpsampleStage {
-                up,
-                resample,
-                resblocks,
-            });
+            stages.push(UpsampleStage { up, resblocks });
             ch = ch_out;
         }
 
-        let act_post = Activation1d::from_weights(weights, "activation_post", ch)?;
-        let post_resample = KaiserResampleFilters::new(filter_slice, ch)?;
-        let post_w = weights.tensor_array_shaped("conv_post.weight", &[1, 7, ch])?;
+        let act_post = Activation1d::from_weights(weights, "activation_post", ch, &rt)?;
         let post_b = if let Some(b) = weights.tensors.get("conv_post.bias") {
-            Some(b.to_mlx_array()?)
+            Some(b.to_metal_buffer(&rt)?)
         } else {
             None
         };
-        let conv_post = Conv1dF32::new(post_w, post_b, 1, 3, 1)?;
-
-        let inv_num_kernels = array!(1.0_f32 / (BIGVGAN_RES_KERNELS.len() as f32));
+        let conv_post = Conv1dLayer {
+            weight: weights.tensor_metal_shaped("conv_post.weight", &[1, 7, ch], &rt)?,
+            bias: post_b,
+            c_in: ch,
+            c_out: 1,
+            kernel_size: 7,
+            padding: 3,
+            dilation: 1,
+        };
 
         Ok(Self {
+            rt,
+            filters,
             conv_pre,
             stages,
             act_post,
-            post_resample,
             conv_post,
-            inv_num_kernels,
         })
     }
 
@@ -503,61 +474,205 @@ impl BigVgan {
     }
 
     /// Synthesizes a `[B, 1, 256 * T_mel]` audio waveform tensor from a `[B, 80, T_mel]` Mel
-    /// spectrogram.
+    /// spectrogram using native Metal `ConvTranspose1d` and fused `Kaiser-Sinc + SnakeBeta`.
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError::Validation`] if `mel` is not 3D `[B, 80, T_mel]` with `T_mel > 0`,
     /// or [`IndexTtsError::Mlx`] if GPU execution fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use mlx_rs::Array;
-    /// use index_tts_rs_core::models::{BigVgan, resolve_model_dir};
-    ///
-    /// if let Ok(dir) = resolve_model_dir(None, "yunfengwang/IndexTTS-2.5-mlx") {
-    ///     let vocoder = BigVgan::load_from_path(dir.join("raw/bigvgan.safetensors"))?;
-    ///     let mel = Array::zeros::<f32>(&[1, 80, 4])?;
-    ///     let wav = vocoder.forward(&mel)?;
-    ///     assert_eq!(wav.shape(), &[1, 1, 1024]);
-    /// }
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    pub fn forward(&self, mel: &Array) -> Result<Array> {
-        if mel.ndim() != 3 || mel.dim(1) != BIGVGAN_NUM_MELS as i32 || mel.dim(2) <= 0 {
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub fn forward(&self, mel: &Tensor) -> Result<Tensor> {
+        if mel.ndim() != 3 || mel.dim(1) != BIGVGAN_NUM_MELS || mel.dim(2) == 0 {
             return Err(IndexTtsError::validation(
                 "mel",
                 format!("expected [B, 80, T_mel], got shape {:?}", mel.shape()),
             ));
         }
+        let b = mel.dim(0);
+        let t_mel = mel.dim(2);
 
-        let mut h = mel.transpose_axes(&[0, 2, 1])?;
-        h = self.conv_pre.forward(&h)?;
+        // Peak stage tensor size is at stage 5 (256 * T_mel * 24 = 6144 * T_mel floats).
+        // Allocate one reusable ping-pong scratch arena sized for the largest stage!
+        let max_tc = b * t_mel * BIGVGAN_HOP_LENGTH * 24;
+        let arena_bytes = (max_tc * 7 * 4).saturating_add(64 * 1024);
+        let arena = ScratchArena::new(&self.rt.ctx, arena_bytes).map_err(metal_err)?;
 
-        for stage in &self.stages {
-            h = stage.up.forward(&h)?;
-            let mut acc: Option<Array> = None;
-            for rb in &stage.resblocks {
-                let y = rb.forward(&h, &stage.resample)?;
-                acc = Some(match acc {
-                    Some(prev) => prev.add(&y)?,
-                    None => y,
-                });
+        // 1. Transpose mel [B, 80, T_mel] -> [B, T_mel, 80] and run conv_pre -> h_cur [B, T_mel,
+        //    1536]
+        let mut h_cur = self
+            .rt
+            .ctx
+            .alloc_buffer(b * t_mel * BIGVGAN_UP_INIT_CH * 4)
+            .map_err(metal_err)?;
+        {
+            arena.reset();
+            let mel_t = arena.alloc_f32(b * t_mel * BIGVGAN_NUM_MELS)?;
+            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+            for bi in 0..b {
+                let src_off = bi * BIGVGAN_NUM_MELS * t_mel * 4;
+                let dst_off = bi * t_mel * BIGVGAN_NUM_MELS * 4;
+                let src_sub = mel
+                    .as_slice()
+                    .subslice(src_off, BIGVGAN_NUM_MELS * t_mel * 4)
+                    .map_err(metal_err)?;
+                let dst_sub = mel_t
+                    .subslice(dst_off, BIGVGAN_NUM_MELS * t_mel * 4)
+                    .map_err(metal_err)?;
+                self.rt
+                    .ops
+                    .transpose_2d_f32(&batch, src_sub, dst_sub, BIGVGAN_NUM_MELS, t_mel);
             }
-            if let Some(summed) = acc {
-                h = summed.multiply(&self.inv_num_kernels)?;
-            }
-            h.eval()?;
+            self.rt.audio.conv1d_f32(
+                &batch,
+                mel_t,
+                self.conv_pre.weight.as_slice(),
+                self.conv_pre.bias.as_deref().map(MetalBuffer::as_slice),
+                h_cur.as_slice(),
+                b,
+                t_mel,
+                t_mel,
+                self.conv_pre.c_in,
+                self.conv_pre.c_out,
+                self.conv_pre.kernel_size,
+                1,
+                self.conv_pre.dilation,
+                self.conv_pre.padding,
+                1,
+            );
+            batch.commit_and_wait().map_err(metal_err)?;
         }
 
-        h = self.act_post.forward(&h, &self.post_resample)?;
-        h = self.conv_post.forward(&h)?;
-        h = clip(&h, (-1.0_f32, 1.0_f32))?;
-        let out = h.transpose_axes(&[0, 2, 1])?.contiguous()?;
-        out.eval()?;
-        Ok(out)
+        // 2. Six upsample + 3x AMPBlock1 stages (one CommandBatch per stage, reusing ScratchArena)
+        let mut cur_t = t_mel;
+        let inv_num_kernels = 1.0_f32 / (BIGVGAN_RES_KERNELS.len() as f32);
+        for stage in &self.stages {
+            let next_t = cur_t * stage.up.stride;
+            let c_out = stage.up.c_out;
+            let count = b * next_t * c_out;
+
+            let next_buf = self.rt.ctx.alloc_buffer(count * 4).map_err(metal_err)?;
+            arena.reset();
+            let up_out = arena.alloc_f32(count)?;
+            let rb_h = arena.alloc_f32(count)?;
+            let xt_a = arena.alloc_f32(count)?;
+            let xt_b = arena.alloc_f32(count)?;
+            let up_scratch = arena.alloc_f32(count * 2)?;
+
+            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+            self.rt.audio.conv_transpose1d_f32(
+                &batch,
+                h_cur.as_slice(),
+                stage.up.weight.as_slice(),
+                Some(stage.up.bias.as_slice()),
+                up_out,
+                b,
+                cur_t,
+                next_t,
+                stage.up.left_skip,
+                stage.up.c_in,
+                c_out,
+                stage.up.kernel_size,
+                stage.up.stride,
+            );
+
+            for (rb_idx, rb) in stage.resblocks.iter().enumerate() {
+                rb.encode(
+                    &self.rt,
+                    &batch,
+                    &self.filters,
+                    up_out,
+                    rb_h,
+                    xt_a,
+                    xt_b,
+                    up_scratch,
+                    b,
+                    next_t,
+                    c_out,
+                );
+                if rb_idx == 0 {
+                    self.rt
+                        .ops
+                        .copy_f32(&batch, rb_h, next_buf.as_slice(), count);
+                } else {
+                    self.rt.ops.binary_f32(
+                        &batch,
+                        next_buf.as_slice(),
+                        rb_h,
+                        next_buf.as_slice(),
+                        count,
+                        BinaryOp::Add,
+                        1.0,
+                    );
+                }
+            }
+            self.rt.ops.affine_scalar_f32(
+                &batch,
+                next_buf.as_slice(),
+                next_buf.as_slice(),
+                count,
+                inv_num_kernels,
+                0.0,
+            );
+            batch.commit_and_wait().map_err(metal_err)?;
+
+            h_cur = next_buf;
+            cur_t = next_t;
+        }
+
+        // 3. Post activation -> conv_post(c -> 1) -> clip(-1, 1)
+        let out_samples = b * cur_t;
+        let out_buf = self
+            .rt
+            .ctx
+            .alloc_buffer(out_samples * 4)
+            .map_err(metal_err)?;
+        {
+            let ch = self.act_post.channels;
+            arena.reset();
+            let act_out = arena.alloc_f32(b * cur_t * ch)?;
+            let up_scratch = arena.alloc_f32(b * cur_t * ch * 2)?;
+
+            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+            self.act_post.encode(
+                &self.rt,
+                &batch,
+                &self.filters,
+                h_cur.as_slice(),
+                up_scratch,
+                act_out,
+                b,
+                cur_t,
+            );
+            self.rt.audio.conv1d_f32(
+                &batch,
+                act_out,
+                self.conv_post.weight.as_slice(),
+                self.conv_post.bias.as_deref().map(MetalBuffer::as_slice),
+                out_buf.as_slice(),
+                b,
+                cur_t,
+                cur_t,
+                self.conv_post.c_in,
+                1,
+                self.conv_post.kernel_size,
+                1,
+                self.conv_post.dilation,
+                self.conv_post.padding,
+                1,
+            );
+            self.rt.ops.clip_f32(
+                &batch,
+                out_buf.as_slice(),
+                out_buf.as_slice(),
+                out_samples,
+                -1.0,
+                1.0,
+            );
+            batch.commit_and_wait().map_err(metal_err)?;
+        }
+
+        // Note: [B, T_wav, 1] is memory-identical to [B, 1, T_wav] since C == 1.
+        Ok(Tensor::from_f32_buffer(out_buf, vec![b, 1, cur_t]))
     }
 
     /// Synthesizes a 1D `Vec<f32>` waveform (`256 * T_mel` samples) from a `[1, 80, T_mel]` Mel
@@ -566,7 +681,7 @@ impl BigVgan {
     /// # Errors
     ///
     /// Returns [`IndexTtsError`] if `mel.dim(0) != 1` or vocoder inference fails.
-    pub fn synthesize_1d(&self, mel: &Array) -> Result<Vec<f32>> {
+    pub fn synthesize_1d(&self, mel: &Tensor) -> Result<Vec<f32>> {
         if mel.dim(0) != 1 {
             return Err(IndexTtsError::validation(
                 "mel",
@@ -574,9 +689,7 @@ impl BigVgan {
             ));
         }
         let wav_3d = self.forward(mel)?;
-        let flat = wav_3d.reshape(&[-1])?;
-        flat.eval()?;
-        Ok(flat.try_as_slice::<f32>()?.to_vec())
+        wav_3d.to_f32_vec()
     }
 }
 
@@ -615,11 +728,12 @@ mod tests {
 
         let (mel_shape, mel_data) = extract_f32(&st, "generated_mel");
         let (_, expected_wav) = extract_f32(&st, "wav_f32");
-        let mel_shape_i32: Vec<i32> = mel_shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-        let mel_arr = Array::from_slice(&mel_data, &mel_shape_i32);
+        let Ok(rt) = CoreMetal::shared() else {
+            return;
+        };
+        let Ok(mel_arr) = Tensor::from_f32_slice(&rt, &mel_data, &mel_shape) else {
+            return;
+        };
 
         let wav_res = vocoder.synthesize_1d(&mel_arr);
         assert!(wav_res.is_ok());

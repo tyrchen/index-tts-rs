@@ -17,7 +17,7 @@ documentation.workspace = true
 default = ["recognizer"]
 # The recognizer actor (sherpa-onnx and MLX runtimes) and first-use model downloads. Without it the crate is the
 # pure-Rust model table and script comparison.
-recognizer = ["dep:arc-swap", "dep:blake3", "dep:flume", "dep:half", "dep:hf-hub", "dep:index-tts-rs-core", "dep:mlx-rs", "dep:sherpa-onnx", "dep:tokio", "dep:tracing"]
+recognizer = ["dep:arc-swap", "dep:blake3", "dep:flume", "dep:half", "dep:hf-hub", "dep:index-tts-metal-runtime", "dep:index-tts-rs-core", "dep:sherpa-onnx", "dep:tokio", "dep:tracing"]
 
 [dependencies]
 arc-swap = { workspace = true, optional = true }
@@ -25,8 +25,8 @@ blake3 = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
 half = { workspace = true, optional = true }
 hf-hub = { workspace = true, optional = true }
+index-tts-metal-runtime = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
-mlx-rs = { workspace = true, optional = true }
 pinyin = { workspace = true, features = ["heteronym", "plain"] }
 sherpa-onnx = { workspace = true, optional = true }
 thiserror.workspace = true

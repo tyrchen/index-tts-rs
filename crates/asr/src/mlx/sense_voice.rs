@@ -1,26 +1,18 @@
-//! `SenseVoice`-Small on MLX: four query embeddings (language, event, emotion, text
-//! normalization) ahead of the features, a 50 + 20 layer SAN-M encoder, and a CTC head whose
+//! `SenseVoice`-Small on native Apple Metal: four query embeddings (language, event, emotion,
+//! text normalization) ahead of the features, a 50 + 20 layer SAN-M encoder, and a CTC head whose
 //! first four frames are the language, emotion, event and normalization tags.
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
-use mlx_rs::{
-    Array, Dtype,
-    ops::{
-        broadcast_to,
-        indexing::{IndexOp, argmax_axis},
-        logsumexp_axis,
-    },
-    transforms::eval,
-};
+use index_tts_metal_runtime::ScratchArena;
 
 use super::{
     ctc::align,
     frontend::{Cmvn, batch_features},
     gguf::Gguf,
     layers::{
-        COMPUTE_DTYPE, LayerNorm, Linear, Padding, SanmEncoder, SanmEncoderLayer, concat_time,
-        tensor,
+        AsrMetal, LayerNorm, Linear, Padding, SanmEncoder, SanmEncoderLayer, embed_positions_f32,
+        view_to_f32,
     },
 };
 use crate::{
@@ -34,7 +26,7 @@ const LFR_M: usize = 7;
 const LFR_N: usize = 6;
 /// Query rows: language (`auto`), the two event / emotion queries, text normalization
 /// (`woitn`: numbers stay as spoken).
-const QUERY_IDS: [i32; 4] = [0, 1, 2, 15];
+const QUERY_IDS: [usize; 4] = [0, 1, 2, 15];
 const TAG_FRAMES: usize = 4;
 const BLANK_ID: i32 = 0;
 /// `SentencePiece`'s word-start mark.
@@ -114,10 +106,13 @@ impl TagIds {
     }
 }
 
-/// The loaded model.
+/// The loaded model on native Apple Metal.
 #[derive(Debug)]
 pub struct SenseVoice {
-    queries: Array,
+    rt: Arc<AsrMetal>,
+    /// Pre-extracted `[4, dim]` query embeddings in FP32.
+    queries: Vec<f32>,
+    query_dim: usize,
     encoder: SanmEncoder,
     tp_encoders: Vec<SanmEncoderLayer>,
     tp_norm: LayerNorm,
@@ -136,18 +131,38 @@ impl SenseVoice {
     ///
     /// Returns [`AsrError::ModelUnavailable`] for missing or malformed files.
     pub fn load(gguf_path: &Path, mvn_path: &Path) -> Result<Self> {
+        let rt = AsrMetal::shared()?;
         let gguf = Gguf::open(gguf_path)?;
-        let heads = gguf.dim("sv.attention_heads")?;
-        let width = gguf.dim("sv.output_size")?;
+        let heads = gguf.usize("sv.attention_heads")?;
+        let width = gguf.usize("sv.output_size")?;
         let blocks = gguf.usize("sv.num_blocks")?;
         let tp_blocks = gguf.usize("sv.tp_blocks")?;
         let vocab = gguf.strings("sv.vocab")?;
-        let embed = tensor(&gguf, "embed.weight", COMPUTE_DTYPE)?;
-        let ids = Array::from_slice(&QUERY_IDS, &[4]);
-        let queries = embed.take_axis(&ids, 0)?.expand_dims(0)?;
+
+        let embed_view = gguf.tensor("embed.weight")?;
+        let &[embed_rows, query_dim] = embed_view.shape else {
+            return Err(AsrError::model(
+                "gguf",
+                format!("`embed.weight` is not 2-D (shape {:?})", embed_view.shape),
+            ));
+        };
+        let embed_vals = view_to_f32(embed_view);
+        let mut queries = Vec::with_capacity(TAG_FRAMES * query_dim);
+        for &qid in &QUERY_IDS {
+            if qid >= embed_rows {
+                return Err(AsrError::model(
+                    "gguf",
+                    format!("query id {qid} out of bounds for embed rows {embed_rows}"),
+                ));
+            }
+            let start = qid * query_dim;
+            queries.extend_from_slice(embed_vals.get(start..start + query_dim).unwrap_or_default());
+        }
+
         let model = Self {
             queries,
-            encoder: SanmEncoder::load(&gguf, "encoder", blocks, heads, width)?,
+            query_dim,
+            encoder: SanmEncoder::load(&gguf, "encoder", blocks, heads, width, &rt)?,
             tp_encoders: (0..tp_blocks)
                 .map(|i| {
                     SanmEncoderLayer::load(
@@ -156,11 +171,12 @@ impl SenseVoice {
                         heads,
                         width,
                         true,
+                        &rt,
                     )
                 })
                 .collect::<Result<_>>()?,
-            tp_norm: LayerNorm::load(&gguf, "encoder.tp_norm")?,
-            ctc: Linear::load(&gguf, "ctc.ctc_lo", true)?,
+            tp_norm: LayerNorm::load(&gguf, "encoder.tp_norm", &rt)?,
+            ctc: Linear::load(&gguf, "ctc.ctc_lo", true, &rt)?,
             cmvn: Cmvn::from_am_mvn(mvn_path)?,
             tags: TagIds::new(&vocab),
             index: vocab
@@ -169,6 +185,7 @@ impl SenseVoice {
                 .filter_map(|(id, piece)| Some((piece.clone(), i32::try_from(id).ok()?)))
                 .collect(),
             vocab,
+            rt,
         };
         model.warm_up()?;
         Ok(model)
@@ -192,15 +209,16 @@ impl SenseVoice {
             .map_or_else(SenseVoiceOutput::empty, |(output, _)| output))
     }
 
-    /// Recognizes a batch of recordings in one pass. Each item also gets the start (seconds) of
-    /// each of its `pieces` (another recognizer's transcript of the same audio, Paraformer
-    /// pieces with `@@` continuations) from CTC forced alignment on this model's output. A piece
-    /// the vocabulary cannot spell, or every piece when the alignment is impossible, has no
-    /// start.
+    /// Recognizes a batch of recordings in a single native Metal `CommandBatch`. Each item also
+    /// gets the start (seconds) of each of its `pieces` (another recognizer's transcript of the
+    /// same audio, Paraformer pieces with `@@` continuations) from CTC forced alignment on this
+    /// model's output. A piece the vocabulary cannot spell, or every piece when the alignment is
+    /// impossible, has no start.
     ///
     /// # Errors
     ///
     /// Returns [`AsrError::Inference`] when the computation fails.
+    #[allow(clippy::too_many_lines)]
     pub fn recognize_batch(
         &self,
         items: &[(&[f32], &[String])],
@@ -213,30 +231,44 @@ impl SenseVoice {
                 .map(|(_, pieces)| (SenseVoiceOutput::empty(), vec![None; pieces.len()]))
                 .collect());
         }
-        let batch = i32::try_from(items.len()).unwrap_or(i32::MAX);
-        let frames = i32::try_from(feats.frames)
-            .map_err(|_| AsrError::TooLong("too many feature frames".to_owned()))?;
-        let dim = i32::try_from(feats.dim).unwrap_or(i32::MAX);
-        let x = Array::from_slice(&feats.data, &[batch, frames, dim]).as_dtype(COMPUTE_DTYPE)?;
-        let queries = broadcast_to(&self.queries, &[batch, 4, dim])?;
-        let x = concat_time(&[queries, x])?;
-        let total = feats.frames + TAG_FRAMES;
-        let padding = if items.len() > 1 {
+        if feats.dim != self.query_dim {
+            return Err(AsrError::Inference(format!(
+                "SenseVoice feature dim {} != query dim {}",
+                feats.dim, self.query_dim
+            )));
+        }
+
+        let b = items.len();
+        let frames = feats.frames;
+        let dim = feats.dim;
+        let total = frames + TAG_FRAMES;
+        let rows = b * total;
+        let width = self.encoder.width();
+        let vocab = self.vocab.len();
+
+        // Prepend `[4, dim]` query embeddings ahead of each batch item's features, then fuse
+        // `sqrt(width)` scaling + sinusoidal PE + FP16 conversion on host.
+        let mut combined = Vec::with_capacity(rows * dim);
+        for bi in 0..b {
+            combined.extend_from_slice(&self.queries);
+            let f_start = bi * frames * dim;
+            combined.extend_from_slice(
+                feats
+                    .data
+                    .get(f_start..f_start + frames * dim)
+                    .unwrap_or_default(),
+            );
+        }
+        let x_emb = embed_positions_f32(&combined, b, total, dim, width);
+        let x_buf = self.rt.ctx.buffer_from_slice(&x_emb)?;
+
+        let padding = if b > 1 {
             let lengths: Vec<usize> = feats.lengths.iter().map(|l| l + TAG_FRAMES).collect();
-            Some(Padding::new(&lengths, total)?)
+            Some(Padding::new(&lengths, total, &self.rt)?)
         } else {
             None
         };
-        let mut h = self.encoder.forward(&x, padding.as_ref())?;
-        for layer in &self.tp_encoders {
-            h = layer.forward(&h, padding.as_ref())?;
-        }
-        let logits = self.ctc.forward(&self.tp_norm.forward(&h)?)?;
-        let best = argmax_axis(&logits, -1, false)?;
-        let tag_logits = logits
-            .index((.., ..3, ..))
-            .as_dtype(Dtype::Float32)?
-            .contiguous()?;
+
         let targets: Vec<Vec<Option<Vec<i32>>>> =
             items.iter().map(|(_, pieces)| self.spell(pieces)).collect();
         let mut columns: Vec<i32> = vec![BLANK_ID];
@@ -245,47 +277,111 @@ impl SenseVoice {
                 columns.push(*id);
             }
         }
-        let emissions = if columns.len() > 1 {
-            // Log-probabilities of the needed ids only: their logits minus the log-sum-exp over
-            // the vocabulary, without materializing every log-probability.
-            let text = logits.index((.., i32::try_from(TAG_FRAMES).unwrap_or(4).., ..));
-            let norm = logsumexp_axis(&text, -1, true)?;
-            let ids = Array::from_slice(&columns, &[i32::try_from(columns.len()).unwrap_or(1)]);
-            let picked = text.take_axis(&ids, 2)?.subtract(&norm)?;
-            Some(picked.as_dtype(Dtype::Float32)?.contiguous()?)
+        let cols_u32: Option<Vec<u32>> = if columns.len() > 1 {
+            Some(
+                columns
+                    .iter()
+                    .map(|&id| u32::try_from(id).unwrap_or(0))
+                    .collect(),
+            )
         } else {
             None
         };
-        match &emissions {
-            Some(e) => eval([&best, &tag_logits, e])?,
-            None => eval([&best, &tag_logits])?,
-        }
-        let sliced = |err: mlx_rs::error::AsSliceError| AsrError::Inference(err.to_string());
-        let best: &[u32] = best.try_as_slice().map_err(sliced)?;
-        let tag_logits: &[f32] = tag_logits.try_as_slice().map_err(sliced)?;
-        let emissions: Option<&[f32]> = emissions
+        let cols_buf = cols_u32
             .as_ref()
-            .map(|e| e.try_as_slice().map_err(sliced))
+            .map(|c| self.rt.ctx.buffer_from_slice(c))
             .transpose()?;
-        let vocab = self.vocab.len();
+        let emissions_buf = cols_u32
+            .as_ref()
+            .map(|c| self.rt.ctx.alloc_buffer(b * frames * c.len() * 4))
+            .transpose()?;
+
+        let logits_buf = self.rt.ctx.alloc_buffer(rows * vocab * 4)?;
+        let best_buf = self.rt.ctx.alloc_buffer(rows * 4)?;
+        let max_dim = width.max(dim);
+        let arena_bytes = rows.saturating_mul(24 * max_dim).saturating_add(16 * 1024) * 4;
+        let arena = ScratchArena::new(&self.rt.ctx, arena_bytes)?;
+        let h_a = arena.alloc_f32(rows * width)?;
+        let h_b = arena.alloc_f32(rows * width)?;
+
+        let batch = self.rt.ctx.begin_batch()?;
+        self.encoder.encode(
+            &self.rt,
+            &batch,
+            &arena,
+            x_buf.as_slice(),
+            padding.as_ref(),
+            h_a,
+            b,
+            total,
+        )?;
+        let mut cur_is_a = true;
+        for layer in &self.tp_encoders {
+            let (src, dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+            layer.encode(
+                &self.rt,
+                &batch,
+                &arena,
+                src,
+                padding.as_ref(),
+                dst,
+                b,
+                total,
+            )?;
+            cur_is_a = !cur_is_a;
+        }
+        let (final_src, norm_dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+        self.tp_norm
+            .encode(&self.rt, &batch, final_src, norm_dst, rows);
+        self.ctc
+            .encode(&self.rt, &batch, norm_dst, logits_buf.as_slice(), rows);
+        self.rt.asr.argmax_f32(
+            &batch,
+            logits_buf.as_slice(),
+            best_buf.as_slice(),
+            rows,
+            vocab,
+        );
+        if let (Some(c_buf), Some(e_buf)) = (&cols_buf, &emissions_buf) {
+            self.rt.asr.sensevoice_ctc_emissions_f32(
+                &batch,
+                logits_buf.as_slice(),
+                c_buf.as_slice(),
+                e_buf.as_slice(),
+                b,
+                total,
+                TAG_FRAMES,
+                vocab,
+                columns.len(),
+            );
+        }
+        batch.commit_and_wait()?;
+
+        let best = best_buf.as_typed_slice::<u32>(rows)?;
+        let logits_f32 = logits_buf.as_typed_slice::<f32>(rows * vocab)?;
+        let emissions = emissions_buf
+            .as_ref()
+            .map(|e| e.as_typed_slice::<f32>(b * frames * columns.len()))
+            .transpose()?;
+
         let mut out = Vec::with_capacity(items.len());
-        for (b, ((_, pieces), &len)) in items.iter().zip(&feats.lengths).enumerate() {
+        for (bi, ((_, pieces), &len)) in items.iter().zip(&feats.lengths).enumerate() {
             if len == 0 {
                 out.push((SenseVoiceOutput::empty(), vec![None; pieces.len()]));
                 continue;
             }
             let row = |r: usize| {
-                let at = (b * 3 + r) * vocab;
-                tag_logits.get(at..at + vocab).unwrap_or_default()
+                let at = (bi * total + r) * vocab;
+                logits_f32.get(at..at + vocab).unwrap_or_default()
             };
             let best_b = best
-                .get(b * total..b * total + TAG_FRAMES + len)
+                .get(bi * total..bi * total + TAG_FRAMES + len)
                 .unwrap_or_default();
-            let width = columns.len();
-            let starts = match (emissions, targets.get(b)) {
+            let col_w = columns.len();
+            let starts = match (emissions, targets.get(bi)) {
                 (Some(e), Some(t)) => {
-                    let at = b * feats.frames * width;
-                    let e_b = e.get(at..at + len * width).unwrap_or_default();
+                    let at = bi * frames * col_w;
+                    let e_b = e.get(at..at + len * col_w).unwrap_or_default();
                     piece_starts(e_b, &columns, t)
                 }
                 _ => vec![None; pieces.len()],

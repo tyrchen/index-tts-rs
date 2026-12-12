@@ -16,7 +16,7 @@ use index_tts_rs_service::{
 use serde::{Deserialize, Serialize};
 
 /// Protocol version; bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Maximum accepted request line length in bytes.
 pub const MAX_LINE_BYTES: usize = 256 * 1024;
 
@@ -239,7 +239,13 @@ pub enum Response {
     /// Result of an `align` request.
     Aligned(Box<AlignResult>),
     /// Result of a `listen` request.
-    Heard(Box<ListenResult>),
+    ///
+    /// Nested under `result` so `ListenResult.event` (`SenseVoice` acoustic event tag) never
+    /// collides with the envelope's `#[serde(tag = "event")]` discriminator.
+    Heard {
+        /// Recognizer output.
+        result: Box<ListenResult>,
+    },
     /// Result of a `verify` request.
     Verified(Box<VerifyResult>),
     /// Job planned.
@@ -405,15 +411,33 @@ mod tests {
     #[test]
     fn test_should_read_heard_events() -> serde_json::Result<()> {
         let envelope: ResponseEnvelope = from_str(
-            r#"{"id":6,"event":"heard","recognizer":{"name":"sherpa-onnx","version":1,
+            r#"{"id":6,"event":"heard","result":{"recognizer":{"name":"sherpa-onnx","version":1,
                 "model":"paraformer","repo":"r","revision":"v"},"text":"北北","tokens":[
                 {"text":"北","start":0.5,"end":0.75},{"text":"北","start":0.75,"end":1.0}],
                 "durationSecs":1.0,"listenSecs":0.05,"timings":{"audioMs":1.0,"loadMs":0.0,
-                "recognizeMs":40.0,"totalMs":42.0}}"#,
+                "recognizeMs":40.0,"totalMs":42.0}}}"#,
         )?;
-        assert!(
-            matches!(envelope.response, Response::Heard(result) if result.tokens.len() == 2 && !result.model_downloaded)
-        );
+        assert!(matches!(
+            envelope.response,
+            Response::Heard { ref result } if result.tokens.len() == 2 && !result.model_downloaded
+        ));
+
+        // Regression test: SenseVoice populates `ListenResult.event`, which must round-trip
+        // without colliding with `Response`'s `#[serde(tag = "event")]`.
+        let with_event: ResponseEnvelope = from_str(
+            r#"{"id":7,"event":"heard","result":{"recognizer":{"name":"mlx","version":1,
+                "model":"sense-voice","repo":"r","revision":"v"},"text":"你好","tokens":[],
+                "language":{"label":"zh","score":0.99},"emotion":{"label":"neutral","score":0.95},
+                "event":{"label":"speech","score":0.98},"durationSecs":1.0,"listenSecs":0.03,
+                "timings":{"audioMs":1.0,"loadMs":0.0,"recognizeMs":25.0,"totalMs":26.0}}}"#,
+        )?;
+        let encoded = serde_json::to_string(&with_event)?;
+        let decoded: ResponseEnvelope = from_str(&encoded)?;
+        assert!(matches!(
+            decoded.response,
+            Response::Heard { ref result }
+                if result.event.as_ref().is_some_and(|tag| tag.label == "speech")
+        ));
         Ok(())
     }
 

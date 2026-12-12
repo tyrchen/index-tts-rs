@@ -193,7 +193,7 @@ impl DaemonClient {
             })
             .await?;
         match self.recv(id).await? {
-            Response::Heard(result) => Ok(*result),
+            Response::Heard { result } => Ok(*result),
             Response::Error { error } => Err(error),
             other => Err(unexpected(&other)),
         }

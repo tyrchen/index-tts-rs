@@ -1,35 +1,18 @@
 //! Conditional Flow Matching (CFM) `DiT` estimator (`cfm_estimator.safetensors`) and all-GPU
-//! 25-step Euler ODE solver with Classifier-Free Guidance (CFG).
-//!
-//! Architecture (`index_tts_2_5_mlx/models/cfm.py`):
-//! - Dual sinusoidal `TimestepEmbedder` (`t_embedder` for transformer `AdaLN` & `FinalLayer`,
-//!   `t_embedder2` for `WaveNet`, with `1000.0 * t * freqs`).
-//! - 13-layer U-ViT `Transformer` (`512` dim, `8` heads, `64` head dim, `RoPE` `base=10000`,
-//!   `AdaLN` with `w * RMSNorm(x) + b`, `SwiGLU` MLP `1536`, long skip connections `0..=5 ->
-//!   7..=12`).
-//! - Post-transformer `skip_linear(cat(h, x))` -> `conv1(x_res)` -> 8-layer `WaveNet(h, t2) +
-//!   res_projection(x_res)`.
-//! - `FinalLayer(h, t1)` (`LayerNorm(eps=1e-6, affine=false)` + `AdaLN` modulation + `Linear(512 ->
-//!   512)`)
-//!   + `conv2` (`Conv1d(512 -> 80, k=1)`).
+//! 25-step Euler ODE solver with Classifier-Free Guidance (CFG) on native Apple Metal.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use mlx_rs::{
-    Array, array,
-    fast::{
-        ScaledDotProductAttentionMask, layer_norm, rms_norm, rope, scaled_dot_product_attention,
-    },
-    nn::silu,
-    ops::{
-        addmm, broadcast_to, concatenate, conv1d, indexing::TryIndexOp, sigmoid, split_equal, tanh,
-        zeros,
-    },
+use index_tts_metal_runtime::{
+    BufferSlice, CommandBatch, MetalBuffer, ScratchArena,
+    ops::{BinaryOp, GatedSplitMode, UnaryAct},
 };
 
 use crate::{
     error::{IndexTtsError, Result},
-    models::{FilteredWeights, ModelWeightKind, SafeTensorsLoader},
+    models::{
+        CoreMetal, FilteredWeights, ModelWeightKind, SafeTensorsLoader, Tensor, metal::metal_err,
+    },
 };
 
 /// Transformer & `WaveNet` model dimension (`512`).
@@ -59,35 +42,27 @@ pub const CFM_MERGED_IN_DIM: usize = CFM_IN_CHANNELS * 2 + CFM_DIM + CFM_STYLE_D
 
 const SKIP_SPLIT_LAYER: usize = CFM_NUM_LAYERS / 2;
 const FINAL_NORM_EPS: f32 = 1e-6;
-
-fn linear_bias(x: &Array, weight: &Array, bias: &Array) -> Result<Array> {
-    Ok(addmm(bias, x, weight.t(), None, None)?)
-}
+const ATTN_SCALE: f32 = 0.125;
 
 /// Precomputes rotary position embedding cosine/sine tables `[seq_len, 32, 2]`.
 ///
 /// # Errors
 ///
-/// Returns [`IndexTtsError::Validation`] if `seq_len == 0` or exceeds `i32::MAX`.
+/// Returns [`IndexTtsError::Validation`] if `seq_len == 0`.
 #[allow(clippy::cast_precision_loss)]
-pub fn compute_rope_freqs(seq_len: usize) -> Result<Array> {
+pub fn compute_rope_freqs(seq_len: usize) -> Result<Tensor> {
     if seq_len == 0 {
         return Err(IndexTtsError::validation(
             "seq_len",
             "seq_len must be >= 1 for RoPE frequency table",
         ));
     }
-    let seq_len_i32 = i32::try_from(seq_len)
-        .map_err(|_| IndexTtsError::validation("seq_len", "seq_len exceeds i32::MAX"))?;
     let half_dim = CFM_HEAD_DIM / 2;
-    let half_dim_i32 = i32::try_from(half_dim).unwrap_or(32);
-
     let mut inv_freqs = Vec::with_capacity(half_dim);
     for k in 0..half_dim {
         let exponent = (2 * k) as f32 / (CFM_HEAD_DIM as f32);
         inv_freqs.push(1.0_f32 / CFM_ROPE_BASE.powf(exponent));
     }
-
     let mut table = Vec::with_capacity(seq_len * half_dim * 2);
     for t in 0..seq_len {
         let t_f32 = t as f32;
@@ -97,271 +72,481 @@ pub fn compute_rope_freqs(seq_len: usize) -> Result<Array> {
             table.push(angle.sin());
         }
     }
-    Ok(Array::from_slice(&table, &[seq_len_i32, half_dim_i32, 2]))
+    let rt = CoreMetal::shared()?;
+    Tensor::from_f32_slice(&rt, &table, &[seq_len, half_dim, 2])
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn build_rope_cos_sin(rt: &CoreMetal, seq_len: usize) -> Result<(MetalBuffer, MetalBuffer)> {
+    let half_dim = CFM_HEAD_DIM / 2;
+    let mut inv_freqs = Vec::with_capacity(half_dim);
+    for k in 0..half_dim {
+        let exponent = (2 * k) as f32 / (CFM_HEAD_DIM as f32);
+        inv_freqs.push(1.0_f32 / CFM_ROPE_BASE.powf(exponent));
+    }
+    let mut cos_v = Vec::with_capacity(seq_len * half_dim);
+    let mut sin_v = Vec::with_capacity(seq_len * half_dim);
+    for t in 0..seq_len {
+        let tf = t as f32;
+        for &freq in &inv_freqs {
+            let angle = tf * freq;
+            cos_v.push(angle.cos());
+            sin_v.push(angle.sin());
+        }
+    }
+    Ok((
+        rt.ctx.buffer_from_slice(&cos_v).map_err(metal_err)?,
+        rt.ctx.buffer_from_slice(&sin_v).map_err(metal_err)?,
+    ))
 }
 
 #[derive(Debug, Clone)]
 struct TimestepEmbedder {
-    freqs_1000: Array,
-    mlp0_weight: Array,
-    mlp0_bias: Array,
-    mlp2_weight: Array,
-    mlp2_bias: Array,
+    freqs_1000: Vec<f32>,
+    mlp0_weight: Arc<MetalBuffer>,
+    mlp0_bias: Arc<MetalBuffer>,
+    mlp2_weight: Arc<MetalBuffer>,
+    mlp2_bias: Arc<MetalBuffer>,
 }
 
 impl TimestepEmbedder {
     #[allow(clippy::cast_precision_loss)]
-    fn from_weights(weights: &FilteredWeights, prefix: &str) -> Result<Self> {
+    fn from_weights(weights: &FilteredWeights, prefix: &str, rt: &CoreMetal) -> Result<Self> {
         let half = 128_usize;
         let ln_10000 = 10_000.0_f32.ln();
-        let mut freq_vals = Vec::with_capacity(half);
+        let mut freqs_1000 = Vec::with_capacity(half);
         for k in 0..half {
-            freq_vals.push(1000.0_f32 * (-ln_10000 * (k as f32) / (half as f32)).exp());
+            freqs_1000.push(1000.0_f32 * (-ln_10000 * (k as f32) / (half as f32)).exp());
         }
-        let freqs_1000 = Array::from_slice(&freq_vals, &[1, 128]);
-        let mlp0_weight = weights
-            .tensor_array_shaped(&format!("{prefix}.mlp.layers.0.weight"), &[CFM_DIM, 256])?;
-        let mlp0_bias =
-            weights.tensor_array_shaped(&format!("{prefix}.mlp.layers.0.bias"), &[CFM_DIM])?;
-        let mlp2_weight = weights.tensor_array_shaped(
-            &format!("{prefix}.mlp.layers.2.weight"),
-            &[CFM_DIM, CFM_DIM],
-        )?;
-        let mlp2_bias =
-            weights.tensor_array_shaped(&format!("{prefix}.mlp.layers.2.bias"), &[CFM_DIM])?;
         Ok(Self {
             freqs_1000,
-            mlp0_weight,
-            mlp0_bias,
-            mlp2_weight,
-            mlp2_bias,
+            mlp0_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.mlp.layers.0.weight"),
+                &[CFM_DIM, 256],
+                rt,
+            )?,
+            mlp0_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.mlp.layers.0.bias"),
+                &[CFM_DIM],
+                rt,
+            )?,
+            mlp2_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.mlp.layers.2.weight"),
+                &[CFM_DIM, CFM_DIM],
+                rt,
+            )?,
+            mlp2_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.mlp.layers.2.bias"),
+                &[CFM_DIM],
+                rt,
+            )?,
         })
     }
 
-    fn forward(&self, t: &Array) -> Result<Array> {
-        let args = t.reshape(&[-1, 1])?.multiply(&self.freqs_1000)?;
-        let emb = concatenate(&[&args.cos()?, &args.sin()?], -1)?;
-        let h = silu(&linear_bias(&emb, &self.mlp0_weight, &self.mlp0_bias)?)?;
-        linear_bias(&h, &self.mlp2_weight, &self.mlp2_bias)
+    /// Precomputes `[n_steps, 512]` timestep embeddings for `t_vals` on GPU in one batch.
+    fn precompute_table(&self, rt: &CoreMetal, t_vals: &[f32]) -> Result<MetalBuffer> {
+        let n = t_vals.len();
+        let mut sincos = Vec::with_capacity(n * 256);
+        for &t in t_vals {
+            for &f in &self.freqs_1000 {
+                sincos.push((t * f).cos());
+            }
+            for &f in &self.freqs_1000 {
+                sincos.push((t * f).sin());
+            }
+        }
+        let in_buf = rt.ctx.buffer_from_slice(&sincos).map_err(metal_err)?;
+        let mid_buf = rt.ctx.alloc_buffer(n * CFM_DIM * 4).map_err(metal_err)?;
+        let out_buf = rt.ctx.alloc_buffer(n * CFM_DIM * 4).map_err(metal_err)?;
+        let batch = rt.ctx.begin_batch().map_err(metal_err)?;
+        rt.ops.matmul_f32(
+            &batch,
+            in_buf.as_slice(),
+            self.mlp0_weight.as_slice(),
+            Some(self.mlp0_bias.as_slice()),
+            mid_buf.as_slice(),
+            n,
+            256,
+            CFM_DIM,
+        );
+        rt.ops.unary_act_f32(
+            &batch,
+            mid_buf.as_slice(),
+            mid_buf.as_slice(),
+            n * CFM_DIM,
+            UnaryAct::Silu,
+        );
+        rt.ops.matmul_f32(
+            &batch,
+            mid_buf.as_slice(),
+            self.mlp2_weight.as_slice(),
+            Some(self.mlp2_bias.as_slice()),
+            out_buf.as_slice(),
+            n,
+            CFM_DIM,
+            CFM_DIM,
+        );
+        batch.commit_and_wait().map_err(metal_err)?;
+        Ok(out_buf)
     }
 }
 
 #[derive(Debug, Clone)]
 struct AdaLn {
-    proj_weight: Array,
-    proj_bias: Array,
-    norm_weight: Array,
+    proj_weight: Arc<MetalBuffer>,
+    proj_bias: Arc<MetalBuffer>,
+    norm_weight: Arc<MetalBuffer>,
 }
 
 impl AdaLn {
-    fn from_weights(weights: &FilteredWeights, prefix: &str) -> Result<Self> {
-        let proj_weight = weights.tensor_array_shaped(
-            &format!("{prefix}.project_layer.weight"),
-            &[CFM_DIM * 2, CFM_DIM],
-        )?;
-        let proj_bias =
-            weights.tensor_array_shaped(&format!("{prefix}.project_layer.bias"), &[CFM_DIM * 2])?;
-        let norm_weight =
-            weights.tensor_array_shaped(&format!("{prefix}.norm.weight"), &[CFM_DIM])?;
+    fn from_weights(weights: &FilteredWeights, prefix: &str, rt: &CoreMetal) -> Result<Self> {
         Ok(Self {
-            proj_weight,
-            proj_bias,
-            norm_weight,
+            proj_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.project_layer.weight"),
+                &[CFM_DIM * 2, CFM_DIM],
+                rt,
+            )?,
+            proj_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.project_layer.bias"),
+                &[CFM_DIM * 2],
+                rt,
+            )?,
+            norm_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.norm.weight"),
+                &[CFM_DIM],
+                rt,
+            )?,
         })
     }
 
-    fn forward(&self, x: &Array, c_expanded: &Array) -> Result<Array> {
-        let wb = linear_bias(c_expanded, &self.proj_weight, &self.proj_bias)?;
-        let parts = split_equal(&wb, 2, -1)?;
-        let (Some(w), Some(b)) = (parts.first(), parts.get(1)) else {
-            return Err(IndexTtsError::mlx("failed to split AdaLN modulation"));
-        };
-        let normed = rms_norm(x, Some(&self.norm_weight), CFM_NORM_EPS)?;
-        Ok(w.multiply(&normed)?.add(b)?)
+    /// Encodes `w * RMSNorm(x) + b` where `c_row` is a single `[512]` timestep vector shared
+    /// across all `rows` (`2 * T`) of `x`.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::many_single_char_names
+    )]
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x: BufferSlice<'_>,
+        c_row: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        rows: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let wb = arena.alloc_f32(CFM_DIM * 2)?;
+        let w = wb.subslice(0, CFM_DIM * 4).map_err(metal_err)?;
+        let b = wb.subslice(CFM_DIM * 4, CFM_DIM * 4).map_err(metal_err)?;
+        let normed = arena.alloc_f32(rows * CFM_DIM)?;
+
+        rt.ops.matmul_f32(
+            batch,
+            c_row,
+            self.proj_weight.as_slice(),
+            Some(self.proj_bias.as_slice()),
+            wb,
+            1,
+            CFM_DIM,
+            CFM_DIM * 2,
+        );
+        rt.ops.rmsnorm_f32(
+            batch,
+            x,
+            Some(self.norm_weight.as_slice()),
+            normed,
+            rows,
+            CFM_DIM,
+            CFM_NORM_EPS,
+        );
+        rt.ops
+            .broadcast_col_f32(batch, normed, w, normed, rows, CFM_DIM, true);
+        rt.ops
+            .broadcast_col_f32(batch, normed, b, dst, rows, CFM_DIM, false);
+        arena.restore(mark);
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
 struct TransformerBlock {
     norm1: AdaLn,
-    wqkv_weight_t: Array,
-    wo_weight_t: Array,
+    wqkv_weight: Arc<MetalBuffer>,
+    wo_weight: Arc<MetalBuffer>,
     norm2: AdaLn,
-    w13_weight_t: Array,
-    w2_weight_t: Array,
-    skip_in_weight: Array,
-    skip_in_bias: Array,
+    w1_weight: Arc<MetalBuffer>,
+    w3_weight: Arc<MetalBuffer>,
+    w2_weight: Arc<MetalBuffer>,
+    skip_in_weight: Arc<MetalBuffer>,
+    skip_in_bias: Arc<MetalBuffer>,
 }
 
 impl TransformerBlock {
-    #[allow(clippy::similar_names)]
-    fn from_weights(weights: &FilteredWeights, layer_idx: usize) -> Result<Self> {
+    fn from_weights(weights: &FilteredWeights, layer_idx: usize, rt: &CoreMetal) -> Result<Self> {
         let prefix = format!("transformer.layers.{layer_idx}");
-        let norm1 = AdaLn::from_weights(weights, &format!("{prefix}.attention_norm"))?;
-        let wqkv_weight = weights.tensor_array_shaped(
-            &format!("{prefix}.attention.wqkv.weight"),
-            &[CFM_DIM * 3, CFM_DIM],
-        )?;
-        let wo_weight = weights.tensor_array_shaped(
-            &format!("{prefix}.attention.wo.weight"),
-            &[CFM_DIM, CFM_DIM],
-        )?;
-        let norm2 = AdaLn::from_weights(weights, &format!("{prefix}.ffn_norm"))?;
-        let w1_weight = weights.tensor_array_shaped(
-            &format!("{prefix}.feed_forward.w1.weight"),
-            &[CFM_INTERMEDIATE, CFM_DIM],
-        )?;
-        let w3_weight = weights.tensor_array_shaped(
-            &format!("{prefix}.feed_forward.w3.weight"),
-            &[CFM_INTERMEDIATE, CFM_DIM],
-        )?;
-        let w2_weight = weights.tensor_array_shaped(
-            &format!("{prefix}.feed_forward.w2.weight"),
-            &[CFM_DIM, CFM_INTERMEDIATE],
-        )?;
-        let skip_in_weight = weights.tensor_array_shaped(
-            &format!("{prefix}.skip_in_linear.weight"),
-            &[CFM_DIM, CFM_DIM * 2],
-        )?;
-        let skip_in_bias =
-            weights.tensor_array_shaped(&format!("{prefix}.skip_in_linear.bias"), &[CFM_DIM])?;
-
-        let wqkv_weight_t = wqkv_weight.t().contiguous()?;
-        let wo_weight_t = wo_weight.t().contiguous()?;
-        let w13_weight_t = concatenate(&[&w1_weight, &w3_weight], 0)?
-            .t()
-            .contiguous()?;
-        let w2_weight_t = w2_weight.t().contiguous()?;
-        wqkv_weight_t.eval()?;
-        wo_weight_t.eval()?;
-        w13_weight_t.eval()?;
-        w2_weight_t.eval()?;
-
         Ok(Self {
-            norm1,
-            wqkv_weight_t,
-            wo_weight_t,
-            norm2,
-            w13_weight_t,
-            w2_weight_t,
-            skip_in_weight,
-            skip_in_bias,
+            norm1: AdaLn::from_weights(weights, &format!("{prefix}.attention_norm"), rt)?,
+            wqkv_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.attention.wqkv.weight"),
+                &[CFM_DIM * 3, CFM_DIM],
+                rt,
+            )?,
+            wo_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.attention.wo.weight"),
+                &[CFM_DIM, CFM_DIM],
+                rt,
+            )?,
+            norm2: AdaLn::from_weights(weights, &format!("{prefix}.ffn_norm"), rt)?,
+            w1_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.feed_forward.w1.weight"),
+                &[CFM_INTERMEDIATE, CFM_DIM],
+                rt,
+            )?,
+            w3_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.feed_forward.w3.weight"),
+                &[CFM_INTERMEDIATE, CFM_DIM],
+                rt,
+            )?,
+            w2_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.feed_forward.w2.weight"),
+                &[CFM_DIM, CFM_INTERMEDIATE],
+                rt,
+            )?,
+            skip_in_weight: weights.tensor_metal_shaped(
+                &format!("{prefix}.skip_in_linear.weight"),
+                &[CFM_DIM, CFM_DIM * 2],
+                rt,
+            )?,
+            skip_in_bias: weights.tensor_metal_shaped(
+                &format!("{prefix}.skip_in_linear.bias"),
+                &[CFM_DIM],
+                rt,
+            )?,
         })
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn forward(&self, x: &Array, c_expanded: &Array, skip_in: Option<&Array>) -> Result<Array> {
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::many_single_char_names
+    )]
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x: BufferSlice<'_>,
+        c_row: BufferSlice<'_>,
+        skip_in: Option<BufferSlice<'_>>,
+        cos_table: BufferSlice<'_>,
+        sin_table: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        b: usize,
+        t: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let rows = b * t;
         let x_in = if let Some(skip) = skip_in {
-            let cat = concatenate(&[x, skip], -1)?;
-            linear_bias(&cat, &self.skip_in_weight, &self.skip_in_bias)?
+            let cat = arena.alloc_f32(rows * CFM_DIM * 2)?;
+            let fused = arena.alloc_f32(rows * CFM_DIM)?;
+            rt.ops
+                .concat_last_dim_f32(batch, x, skip, cat, rows, CFM_DIM, CFM_DIM);
+            rt.ops.matmul_f32(
+                batch,
+                cat,
+                self.skip_in_weight.as_slice(),
+                Some(self.skip_in_bias.as_slice()),
+                fused,
+                rows,
+                CFM_DIM * 2,
+                CFM_DIM,
+            );
+            fused
         } else {
-            x.clone()
+            x
         };
 
-        let batch = x_in.dim(0);
-        let time = x_in.dim(1);
-        let n_head = CFM_NUM_HEADS as i32;
-        let head_dim = CFM_HEAD_DIM as i32;
+        // 1. AdaLN + QKV + RoPE(traditional) + SDPA + Wo + residual
+        let n1 = arena.alloc_f32(rows * CFM_DIM)?;
+        let qkv = arena.alloc_f32(rows * CFM_DIM * 3)?;
+        let q = arena.alloc_f32(rows * CFM_DIM)?;
+        let k = arena.alloc_f32(rows * CFM_DIM)?;
+        let v = arena.alloc_f32(rows * CFM_DIM)?;
+        let attn = arena.alloc_f32(rows * CFM_DIM)?;
+        let hidden = arena.alloc_f32(rows * CFM_DIM)?;
 
-        // 1. Attention with fused Metal RoPE (`traditional = true` interleaved complex rotation)
-        let n1 = self.norm1.forward(&x_in, c_expanded)?;
-        let qkv = n1.matmul(&self.wqkv_weight_t)?;
-        let qkv_parts = split_equal(&qkv, 3, -1)?;
-        let (Some(q_raw), Some(k_raw), Some(v_raw)) =
-            (qkv_parts.first(), qkv_parts.get(1), qkv_parts.get(2))
-        else {
-            return Err(IndexTtsError::mlx("failed to split QKV tensor"));
-        };
-
-        let q_heads = q_raw
-            .reshape(&[batch, time, n_head, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let k_heads = k_raw
-            .reshape(&[batch, time, n_head, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let v_heads = v_raw
-            .reshape(&[batch, time, n_head, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-
-        let q_rope = rope(&q_heads, head_dim, true, CFM_ROPE_BASE, 1.0, 0, None)?;
-        let k_rope = rope(&k_heads, head_dim, true, CFM_ROPE_BASE, 1.0, 0, None)?;
-
-        let attn = scaled_dot_product_attention(
-            q_rope,
-            k_rope,
-            v_heads,
-            0.125_f32,
-            None::<ScaledDotProductAttentionMask>,
+        self.norm1.encode(rt, batch, arena, x_in, c_row, n1, rows)?;
+        rt.ops.matmul_f32(
+            batch,
+            n1,
+            self.wqkv_weight.as_slice(),
             None,
-        )?;
-        let attn_out = attn
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[batch, time, CFM_DIM as i32])?
-            .matmul(&self.wo_weight_t)?;
-        let hidden = x_in.add(&attn_out)?;
+            qkv,
+            rows,
+            CFM_DIM,
+            CFM_DIM * 3,
+        );
+        rt.ops
+            .slice_last_dim_f32(batch, qkv, q, rows, CFM_DIM * 3, 0, CFM_DIM);
+        rt.ops
+            .slice_last_dim_f32(batch, qkv, k, rows, CFM_DIM * 3, CFM_DIM, CFM_DIM);
+        rt.ops
+            .slice_last_dim_f32(batch, qkv, v, rows, CFM_DIM * 3, CFM_DIM * 2, CFM_DIM);
 
-        // 2. Fused SwiGLU FFN (`w1` and `w3` concatenated)
-        let n2 = self.norm2.forward(&hidden, c_expanded)?;
-        let gate_up = n2.matmul(&self.w13_weight_t)?;
-        let gu_parts = split_equal(&gate_up, 2, -1)?;
-        let (Some(gate_raw), Some(up)) = (gu_parts.first(), gu_parts.get(1)) else {
-            return Err(IndexTtsError::mlx("failed to split SwiGLU gate/up tensor"));
-        };
-        let ffn_out = silu(gate_raw)?.multiply(up)?.matmul(&self.w2_weight_t)?;
-        Ok(hidden.add(&ffn_out)?)
+        rt.ops.rope_traditional_f32(
+            batch,
+            q,
+            cos_table,
+            sin_table,
+            b,
+            t,
+            CFM_NUM_HEADS,
+            CFM_HEAD_DIM,
+            0,
+        );
+        rt.ops.rope_traditional_f32(
+            batch,
+            k,
+            cos_table,
+            sin_table,
+            b,
+            t,
+            CFM_NUM_HEADS,
+            CFM_HEAD_DIM,
+            0,
+        );
+        rt.ops.sdpa_full_f32(
+            batch,
+            q,
+            k,
+            v,
+            None,
+            attn,
+            b,
+            t,
+            t,
+            CFM_NUM_HEADS,
+            CFM_NUM_HEADS,
+            CFM_HEAD_DIM,
+            ATTN_SCALE,
+        );
+        // Reuse n1 as attn_out
+        rt.ops.matmul_f32(
+            batch,
+            attn,
+            self.wo_weight.as_slice(),
+            None,
+            n1,
+            rows,
+            CFM_DIM,
+            CFM_DIM,
+        );
+        rt.ops
+            .binary_f32(batch, x_in, n1, hidden, rows * CFM_DIM, BinaryOp::Add, 1.0);
+
+        // 2. AdaLN + SwiGLU FFN + residual
+        let n2 = n1;
+        let gate = arena.alloc_f32(rows * CFM_INTERMEDIATE)?;
+        let up = arena.alloc_f32(rows * CFM_INTERMEDIATE)?;
+        self.norm2
+            .encode(rt, batch, arena, hidden, c_row, n2, rows)?;
+        rt.ops.matmul_f32(
+            batch,
+            n2,
+            self.w1_weight.as_slice(),
+            None,
+            gate,
+            rows,
+            CFM_DIM,
+            CFM_INTERMEDIATE,
+        );
+        rt.ops.matmul_f32(
+            batch,
+            n2,
+            self.w3_weight.as_slice(),
+            None,
+            up,
+            rows,
+            CFM_DIM,
+            CFM_INTERMEDIATE,
+        );
+        rt.ops
+            .swiglu_f32(batch, gate, up, gate, rows * CFM_INTERMEDIATE);
+        rt.ops.matmul_f32(
+            batch,
+            gate,
+            self.w2_weight.as_slice(),
+            None,
+            n2,
+            rows,
+            CFM_INTERMEDIATE,
+            CFM_DIM,
+        );
+        rt.ops
+            .binary_f32(batch, hidden, n2, dst, rows * CFM_DIM, BinaryOp::Add, 1.0);
+        arena.restore(mark);
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
 struct WaveNetLayer {
-    in_weight: Array,
-    in_bias: Array,
-    res_skip_weight: Array,
-    res_skip_bias: Array,
+    in_weight: Arc<MetalBuffer>,
+    in_bias: Arc<MetalBuffer>,
+    res_skip_weight: Arc<MetalBuffer>,
+    res_skip_bias: Arc<MetalBuffer>,
     is_last: bool,
 }
 
 #[derive(Debug, Clone)]
 struct WaveNet {
-    cond_weight: Array,
-    cond_bias: Array,
+    cond_weight: Arc<MetalBuffer>,
+    cond_bias: Arc<MetalBuffer>,
     layers: Vec<WaveNetLayer>,
 }
 
 impl WaveNet {
-    fn from_weights(weights: &FilteredWeights) -> Result<Self> {
-        let cond_weight = weights.tensor_array_shaped(
+    fn from_weights(weights: &FilteredWeights, rt: &CoreMetal) -> Result<Self> {
+        let cond_weight = weights.tensor_metal_shaped(
             "wavenet.cond_layer.weight",
             &[CFM_DIM * 2 * CFM_WN_LAYERS, 1, CFM_DIM],
+            rt,
         )?;
-        let cond_bias = weights
-            .tensor_array_shaped("wavenet.cond_layer.bias", &[CFM_DIM * 2 * CFM_WN_LAYERS])?;
-
+        let cond_bias = weights.tensor_metal_shaped(
+            "wavenet.cond_layer.bias",
+            &[CFM_DIM * 2 * CFM_WN_LAYERS],
+            rt,
+        )?;
         let mut layers = Vec::with_capacity(CFM_WN_LAYERS);
         for i in 0..CFM_WN_LAYERS {
             let is_last = i + 1 == CFM_WN_LAYERS;
-            let in_weight = weights.tensor_array_shaped(
-                &format!("wavenet.in_layers.{i}.weight"),
-                &[CFM_DIM * 2, CFM_WN_KERNEL, CFM_DIM],
-            )?;
-            let in_bias = weights
-                .tensor_array_shaped(&format!("wavenet.in_layers.{i}.bias"), &[CFM_DIM * 2])?;
             let rs_out_ch = if is_last { CFM_DIM } else { CFM_DIM * 2 };
-            let res_skip_weight = weights.tensor_array_shaped(
-                &format!("wavenet.res_skip_layers.{i}.weight"),
-                &[rs_out_ch, 1, CFM_DIM],
-            )?;
-            let res_skip_bias = weights
-                .tensor_array_shaped(&format!("wavenet.res_skip_layers.{i}.bias"), &[rs_out_ch])?;
             layers.push(WaveNetLayer {
-                in_weight,
-                in_bias,
-                res_skip_weight,
-                res_skip_bias,
+                in_weight: weights.tensor_metal_shaped(
+                    &format!("wavenet.in_layers.{i}.weight"),
+                    &[CFM_DIM * 2, CFM_WN_KERNEL, CFM_DIM],
+                    rt,
+                )?,
+                in_bias: weights.tensor_metal_shaped(
+                    &format!("wavenet.in_layers.{i}.bias"),
+                    &[CFM_DIM * 2],
+                    rt,
+                )?,
+                res_skip_weight: weights.tensor_metal_shaped(
+                    &format!("wavenet.res_skip_layers.{i}.weight"),
+                    &[rs_out_ch, 1, CFM_DIM],
+                    rt,
+                )?,
+                res_skip_bias: weights.tensor_metal_shaped(
+                    &format!("wavenet.res_skip_layers.{i}.bias"),
+                    &[rs_out_ch],
+                    rt,
+                )?,
                 is_last,
             });
         }
-
         Ok(Self {
             cond_weight,
             cond_bias,
@@ -369,67 +554,150 @@ impl WaveNet {
         })
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn forward(&self, x: &Array, c_expanded: &Array) -> Result<Array> {
-        let g_all = conv1d(c_expanded, &self.cond_weight, 1, 0, 1, 1)?.add(&self.cond_bias)?;
-        let g_parts = split_equal(&g_all, CFM_WN_LAYERS as i32, -1)?;
-        let mut output = zeros::<f32>(x.shape())?;
-        let mut h = x.clone();
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::many_single_char_names
+    )]
+    fn encode(
+        &self,
+        rt: &CoreMetal,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x_in: BufferSlice<'_>,
+        t2_row: BufferSlice<'_>,
+        out_dst: BufferSlice<'_>,
+        b: usize,
+        t: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let rows = b * t;
+        // Single GEMV over t2_row[512] produces conditioning vector for all 8 layers!
+        let g_all = arena.alloc_f32(CFM_DIM * 2 * CFM_WN_LAYERS)?;
+        rt.ops.matmul_f32(
+            batch,
+            t2_row,
+            self.cond_weight.as_slice(),
+            Some(self.cond_bias.as_slice()),
+            g_all,
+            1,
+            CFM_DIM,
+            CFM_DIM * 2 * CFM_WN_LAYERS,
+        );
 
-        for (layer, g) in self.layers.iter().zip(g_parts.iter()) {
-            let acts = conv1d(&h, &layer.in_weight, 1, 2, 1, 1)?
-                .add(&layer.in_bias)?
-                .add(g)?;
-            let ab = split_equal(&acts, 2, -1)?;
-            let (Some(a), Some(b)) = (ab.first(), ab.get(1)) else {
-                return Err(IndexTtsError::mlx(
-                    "failed to split WaveNet gated activations",
-                ));
-            };
-            let act = tanh(a)?.multiply(&sigmoid(b)?)?;
-            let rs = conv1d(&act, &layer.res_skip_weight, 1, 0, 1, 1)?.add(&layer.res_skip_bias)?;
+        let h = arena.alloc_f32(rows * CFM_DIM)?;
+        let im2col = arena.alloc_f32(rows * CFM_WN_KERNEL * CFM_DIM)?;
+        let acts = arena.alloc_f32(rows * CFM_DIM * 2)?;
+        let gated = arena.alloc_f32(rows * CFM_DIM)?;
+        let rs = arena.alloc_f32(rows * CFM_DIM * 2)?;
+        let part_a = arena.alloc_f32(rows * CFM_DIM)?;
+        let part_b = arena.alloc_f32(rows * CFM_DIM)?;
+
+        rt.ops.copy_f32(batch, x_in, h, rows * CFM_DIM);
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            let g_i = g_all
+                .subslice(i * CFM_DIM * 2 * 4, CFM_DIM * 2 * 4)
+                .map_err(metal_err)?;
+            rt.audio
+                .im2col_1d_f32(batch, h, im2col, b, t, t, CFM_DIM, CFM_WN_KERNEL, 1, 1, 2);
+            rt.ops.matmul_f32(
+                batch,
+                im2col,
+                layer.in_weight.as_slice(),
+                Some(layer.in_bias.as_slice()),
+                acts,
+                rows,
+                CFM_WN_KERNEL * CFM_DIM,
+                CFM_DIM * 2,
+            );
+            rt.ops
+                .broadcast_col_f32(batch, acts, g_i, acts, rows, CFM_DIM * 2, false);
+            rt.ops
+                .gated_split_f32(batch, acts, gated, rows, CFM_DIM, GatedSplitMode::WaveNet);
 
             if layer.is_last {
-                output = output.add(&rs)?;
+                rt.ops.matmul_f32(
+                    batch,
+                    gated,
+                    layer.res_skip_weight.as_slice(),
+                    Some(layer.res_skip_bias.as_slice()),
+                    part_a,
+                    rows,
+                    CFM_DIM,
+                    CFM_DIM,
+                );
+                rt.ops.binary_f32(
+                    batch,
+                    out_dst,
+                    part_a,
+                    out_dst,
+                    rows * CFM_DIM,
+                    BinaryOp::Add,
+                    1.0,
+                );
             } else {
-                let rs_parts = split_equal(&rs, 2, -1)?;
-                let (Some(res_part), Some(skip_part)) = (rs_parts.first(), rs_parts.get(1)) else {
-                    return Err(IndexTtsError::mlx(
-                        "failed to split WaveNet res/skip tensor",
-                    ));
-                };
-                h = h.add(res_part)?;
-                output = output.add(skip_part)?;
+                rt.ops.matmul_f32(
+                    batch,
+                    gated,
+                    layer.res_skip_weight.as_slice(),
+                    Some(layer.res_skip_bias.as_slice()),
+                    rs,
+                    rows,
+                    CFM_DIM,
+                    CFM_DIM * 2,
+                );
+                rt.ops
+                    .slice_last_dim_f32(batch, rs, part_a, rows, CFM_DIM * 2, 0, CFM_DIM);
+                rt.ops
+                    .slice_last_dim_f32(batch, rs, part_b, rows, CFM_DIM * 2, CFM_DIM, CFM_DIM);
+                rt.ops
+                    .binary_f32(batch, h, part_a, h, rows * CFM_DIM, BinaryOp::Add, 1.0);
+                if i == 0 {
+                    rt.ops.copy_f32(batch, part_b, out_dst, rows * CFM_DIM);
+                } else {
+                    rt.ops.binary_f32(
+                        batch,
+                        out_dst,
+                        part_b,
+                        out_dst,
+                        rows * CFM_DIM,
+                        BinaryOp::Add,
+                        1.0,
+                    );
+                }
             }
         }
-        Ok(output)
+        arena.restore(mark);
+        Ok(())
     }
 }
 
-/// Conditional Flow Matching `DiT` estimator (`cfm_estimator.safetensors`).
+/// Conditional Flow Matching `DiT` estimator (`cfm_estimator.safetensors`) on native Apple Metal.
 #[derive(Debug, Clone)]
 pub struct CfmDit {
-    cond_proj_weight: Array,
-    cond_proj_bias: Array,
-    merge_weight: Array,
-    merge_bias: Array,
+    rt: Arc<CoreMetal>,
+    cond_proj_weight: Arc<MetalBuffer>,
+    cond_proj_bias: Arc<MetalBuffer>,
+    merge_weight: Arc<MetalBuffer>,
+    merge_bias: Arc<MetalBuffer>,
     t_embedder: TimestepEmbedder,
     t_embedder2: TimestepEmbedder,
     blocks: Vec<TransformerBlock>,
     transformer_norm: AdaLn,
-    skip_linear_weight: Array,
-    skip_linear_bias: Array,
-    conv1_weight: Array,
-    conv1_bias: Array,
-    res_proj_weight: Array,
-    res_proj_bias: Array,
+    skip_linear_weight: Arc<MetalBuffer>,
+    skip_linear_bias: Arc<MetalBuffer>,
+    conv1_weight: Arc<MetalBuffer>,
+    conv1_bias: Arc<MetalBuffer>,
+    res_proj_weight: Arc<MetalBuffer>,
+    res_proj_bias: Arc<MetalBuffer>,
     wavenet: WaveNet,
-    final_ada_weight: Array,
-    final_ada_bias: Array,
-    final_linear_weight: Array,
-    final_linear_bias: Array,
-    conv2_weight: Array,
-    conv2_bias: Array,
+    final_ada_weight: Arc<MetalBuffer>,
+    final_ada_bias: Arc<MetalBuffer>,
+    final_linear_weight: Arc<MetalBuffer>,
+    final_linear_bias: Arc<MetalBuffer>,
+    conv2_weight: Arc<MetalBuffer>,
+    conv2_bias: Arc<MetalBuffer>,
 }
 
 impl CfmDit {
@@ -439,89 +707,71 @@ impl CfmDit {
     ///
     /// Returns [`IndexTtsError::WeightLoad`] if any required parameter tensor is missing or has
     /// an unexpected shape.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use index_tts_rs_core::models::{
-    ///     CfmDit, ModelWeightKind, SafeTensorsLoader, resolve_model_dir,
-    /// };
-    ///
-    /// if let Ok(dir) = resolve_model_dir(None, "yunfengwang/IndexTTS-2.5-mlx") {
-    ///     let weights = SafeTensorsLoader::load_from_path(
-    ///         ModelWeightKind::CfmEstimator,
-    ///         dir.join("cfm_estimator.safetensors"),
-    ///     )?;
-    ///     let dit = CfmDit::from_weights(&weights)?;
-    ///     assert_eq!(dit.num_layers(), 13);
-    /// }
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
     pub fn from_weights(weights: &FilteredWeights) -> Result<Self> {
-        let cond_proj_weight =
-            weights.tensor_array_shaped("cond_projection.weight", &[CFM_DIM, CFM_DIM])?;
-        let cond_proj_bias = weights.tensor_array_shaped("cond_projection.bias", &[CFM_DIM])?;
-        let merge_weight = weights
-            .tensor_array_shaped("cond_x_merge_linear.weight", &[CFM_DIM, CFM_MERGED_IN_DIM])?;
-        let merge_bias = weights.tensor_array_shaped("cond_x_merge_linear.bias", &[CFM_DIM])?;
-
-        let t_embedder = TimestepEmbedder::from_weights(weights, "t_embedder")?;
-        let t_embedder2 = TimestepEmbedder::from_weights(weights, "t_embedder2")?;
-
+        let rt = CoreMetal::shared()?;
         let mut blocks = Vec::with_capacity(CFM_NUM_LAYERS);
         for i in 0..CFM_NUM_LAYERS {
-            blocks.push(TransformerBlock::from_weights(weights, i)?);
+            blocks.push(TransformerBlock::from_weights(weights, i, &rt)?);
         }
-        let transformer_norm = AdaLn::from_weights(weights, "transformer.norm")?;
-
-        let skip_linear_weight = weights
-            .tensor_array_shaped("skip_linear.weight", &[CFM_DIM, CFM_DIM + CFM_IN_CHANNELS])?;
-        let skip_linear_bias = weights.tensor_array_shaped("skip_linear.bias", &[CFM_DIM])?;
-        let conv1_weight = weights.tensor_array_shaped("conv1.weight", &[CFM_DIM, CFM_DIM])?;
-        let conv1_bias = weights.tensor_array_shaped("conv1.bias", &[CFM_DIM])?;
-        let res_proj_weight =
-            weights.tensor_array_shaped("res_projection.weight", &[CFM_DIM, CFM_DIM])?;
-        let res_proj_bias = weights.tensor_array_shaped("res_projection.bias", &[CFM_DIM])?;
-
-        let wavenet = WaveNet::from_weights(weights)?;
-
-        let final_ada_weight = weights.tensor_array_shaped(
-            "final_layer.adaLN_modulation.layers.1.weight",
-            &[CFM_DIM * 2, CFM_DIM],
-        )?;
-        let final_ada_bias = weights
-            .tensor_array_shaped("final_layer.adaLN_modulation.layers.1.bias", &[CFM_DIM * 2])?;
-        let final_linear_weight =
-            weights.tensor_array_shaped("final_layer.linear.weight", &[CFM_DIM, CFM_DIM])?;
-        let final_linear_bias =
-            weights.tensor_array_shaped("final_layer.linear.bias", &[CFM_DIM])?;
-
-        let conv2_weight =
-            weights.tensor_array_shaped("conv2.weight", &[CFM_IN_CHANNELS, 1, CFM_DIM])?;
-        let conv2_bias = weights.tensor_array_shaped("conv2.bias", &[CFM_IN_CHANNELS])?;
-
         Ok(Self {
-            cond_proj_weight,
-            cond_proj_bias,
-            merge_weight,
-            merge_bias,
-            t_embedder,
-            t_embedder2,
+            cond_proj_weight: weights.tensor_metal_shaped(
+                "cond_projection.weight",
+                &[CFM_DIM, CFM_DIM],
+                &rt,
+            )?,
+            cond_proj_bias: weights.tensor_metal_shaped("cond_projection.bias", &[CFM_DIM], &rt)?,
+            merge_weight: weights.tensor_metal_shaped(
+                "cond_x_merge_linear.weight",
+                &[CFM_DIM, CFM_MERGED_IN_DIM],
+                &rt,
+            )?,
+            merge_bias: weights.tensor_metal_shaped("cond_x_merge_linear.bias", &[CFM_DIM], &rt)?,
+            t_embedder: TimestepEmbedder::from_weights(weights, "t_embedder", &rt)?,
+            t_embedder2: TimestepEmbedder::from_weights(weights, "t_embedder2", &rt)?,
             blocks,
-            transformer_norm,
-            skip_linear_weight,
-            skip_linear_bias,
-            conv1_weight,
-            conv1_bias,
-            res_proj_weight,
-            res_proj_bias,
-            wavenet,
-            final_ada_weight,
-            final_ada_bias,
-            final_linear_weight,
-            final_linear_bias,
-            conv2_weight,
-            conv2_bias,
+            transformer_norm: AdaLn::from_weights(weights, "transformer.norm", &rt)?,
+            skip_linear_weight: weights.tensor_metal_shaped(
+                "skip_linear.weight",
+                &[CFM_DIM, CFM_DIM + CFM_IN_CHANNELS],
+                &rt,
+            )?,
+            skip_linear_bias: weights.tensor_metal_shaped("skip_linear.bias", &[CFM_DIM], &rt)?,
+            conv1_weight: weights.tensor_metal_shaped("conv1.weight", &[CFM_DIM, CFM_DIM], &rt)?,
+            conv1_bias: weights.tensor_metal_shaped("conv1.bias", &[CFM_DIM], &rt)?,
+            res_proj_weight: weights.tensor_metal_shaped(
+                "res_projection.weight",
+                &[CFM_DIM, CFM_DIM],
+                &rt,
+            )?,
+            res_proj_bias: weights.tensor_metal_shaped("res_projection.bias", &[CFM_DIM], &rt)?,
+            wavenet: WaveNet::from_weights(weights, &rt)?,
+            final_ada_weight: weights.tensor_metal_shaped(
+                "final_layer.adaLN_modulation.layers.1.weight",
+                &[CFM_DIM * 2, CFM_DIM],
+                &rt,
+            )?,
+            final_ada_bias: weights.tensor_metal_shaped(
+                "final_layer.adaLN_modulation.layers.1.bias",
+                &[CFM_DIM * 2],
+                &rt,
+            )?,
+            final_linear_weight: weights.tensor_metal_shaped(
+                "final_layer.linear.weight",
+                &[CFM_DIM, CFM_DIM],
+                &rt,
+            )?,
+            final_linear_bias: weights.tensor_metal_shaped(
+                "final_layer.linear.bias",
+                &[CFM_DIM],
+                &rt,
+            )?,
+            conv2_weight: weights.tensor_metal_shaped(
+                "conv2.weight",
+                &[CFM_IN_CHANNELS, 1, CFM_DIM],
+                &rt,
+            )?,
+            conv2_bias: weights.tensor_metal_shaped("conv2.bias", &[CFM_IN_CHANNELS], &rt)?,
+            rt,
         })
     }
 
@@ -541,97 +791,208 @@ impl CfmDit {
         self.blocks.len()
     }
 
-    /// Evaluates a single `DiT` step on `[B, T, 80]` `x_t` and `[B, T, 864]` `x_merged`.
-    fn forward_merged(&self, x_t: &Array, x_merged: &Array, t: &Array) -> Result<Array> {
-        let mut h = linear_bias(x_merged, &self.merge_weight, &self.merge_bias)?;
-        let t1 = self.t_embedder.forward(t)?;
-        let batch = h.dim(0);
-        let dim = h.dim(2);
-        let t1_expanded = t1.reshape(&[batch, 1, dim])?;
+    /// Encodes one CFG `DiT` velocity step (`B=2`, `rows=2*t_total`) inside `batch`, writing
+    /// time-major `[2, t_total, 80]` velocity into `v_out`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn encode_step(
+        &self,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x_cfg_t: BufferSlice<'_>,
+        x_merged: BufferSlice<'_>,
+        t1_row: BufferSlice<'_>,
+        t2_row: BufferSlice<'_>,
+        cos_table: BufferSlice<'_>,
+        sin_table: BufferSlice<'_>,
+        v_out: BufferSlice<'_>,
+        t_total: usize,
+    ) -> Result<()> {
+        let mark = arena.mark();
+        let b = 2_usize;
+        let rows = b * t_total;
 
-        let mut skips: Vec<Array> = Vec::with_capacity(SKIP_SPLIT_LAYER);
+        let h_a = arena.alloc_f32(rows * CFM_DIM)?;
+        let h_b = arena.alloc_f32(rows * CFM_DIM)?;
+        let mut skip_slots = Vec::with_capacity(SKIP_SPLIT_LAYER);
+        for _ in 0..SKIP_SPLIT_LAYER {
+            skip_slots.push(arena.alloc_f32(rows * CFM_DIM)?);
+        }
+
+        // 1. cond_x_merge_linear: [2*T, 864] -> [2*T, 512]
+        self.rt.ops.matmul_f32(
+            batch,
+            x_merged,
+            self.merge_weight.as_slice(),
+            Some(self.merge_bias.as_slice()),
+            h_a,
+            rows,
+            CFM_MERGED_IN_DIM,
+            CFM_DIM,
+        );
+
+        // 2. 13 U-ViT Transformer layers with long skip connections
+        let mut cur_is_a = true;
+        let mut skip_depth = 0_usize;
         for (i, block) in self.blocks.iter().enumerate() {
+            let (src, dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
             let skip_in = if i > SKIP_SPLIT_LAYER {
-                skips.pop()
+                skip_depth = skip_depth.saturating_sub(1);
+                skip_slots.get(skip_depth).copied()
             } else {
                 None
             };
-            h = block.forward(&h, &t1_expanded, skip_in.as_ref())?;
-            if i < SKIP_SPLIT_LAYER {
-                skips.push(h.clone());
+            block.encode(
+                &self.rt, batch, arena, src, t1_row, skip_in, cos_table, sin_table, dst, b, t_total,
+            )?;
+            if i < SKIP_SPLIT_LAYER
+                && let Some(&slot) = skip_slots.get(skip_depth)
+            {
+                self.rt.ops.copy_f32(batch, dst, slot, rows * CFM_DIM);
+                skip_depth += 1;
             }
+            cur_is_a = !cur_is_a;
         }
-        h = self.transformer_norm.forward(&h, &t1_expanded)?;
+        let (tr_src, tr_dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+        self.transformer_norm
+            .encode(&self.rt, batch, arena, tr_src, t1_row, tr_dst, rows)?;
 
-        let hx = concatenate(&[&h, x_t], -1)?;
-        let x_res = linear_bias(&hx, &self.skip_linear_weight, &self.skip_linear_bias)?;
-        h = linear_bias(&x_res, &self.conv1_weight, &self.conv1_bias)?;
+        // 3. skip_linear(cat(h, x_t)) -> conv1 -> WaveNet + res_projection
+        let hx = arena.alloc_f32(rows * (CFM_DIM + CFM_IN_CHANNELS))?;
+        let x_res = tr_src;
+        self.rt
+            .ops
+            .concat_last_dim_f32(batch, tr_dst, x_cfg_t, hx, rows, CFM_DIM, CFM_IN_CHANNELS);
+        self.rt.ops.matmul_f32(
+            batch,
+            hx,
+            self.skip_linear_weight.as_slice(),
+            Some(self.skip_linear_bias.as_slice()),
+            x_res,
+            rows,
+            CFM_DIM + CFM_IN_CHANNELS,
+            CFM_DIM,
+        );
+        let conv1_out = tr_dst;
+        self.rt.ops.matmul_f32(
+            batch,
+            x_res,
+            self.conv1_weight.as_slice(),
+            Some(self.conv1_bias.as_slice()),
+            conv1_out,
+            rows,
+            CFM_DIM,
+            CFM_DIM,
+        );
+        let wn_out = arena.alloc_f32(rows * CFM_DIM)?;
+        self.wavenet.encode(
+            &self.rt, batch, arena, conv1_out, t2_row, wn_out, b, t_total,
+        )?;
+        let res_proj = conv1_out;
+        self.rt.ops.matmul_f32(
+            batch,
+            x_res,
+            self.res_proj_weight.as_slice(),
+            Some(self.res_proj_bias.as_slice()),
+            res_proj,
+            rows,
+            CFM_DIM,
+            CFM_DIM,
+        );
+        self.rt.ops.binary_f32(
+            batch,
+            wn_out,
+            res_proj,
+            wn_out,
+            rows * CFM_DIM,
+            BinaryOp::Add,
+            1.0,
+        );
 
-        let t2 = self.t_embedder2.forward(t)?;
-        let t2_expanded = t2.reshape(&[batch, 1, dim])?;
-        let wn_out = self.wavenet.forward(&h, &t2_expanded)?;
-        let res_proj = linear_bias(&x_res, &self.res_proj_weight, &self.res_proj_bias)?;
-        h = wn_out.add(&res_proj)?;
+        // 4. FinalLayer(h, t1) + conv2(512 -> 80)
+        let t1_silu = arena.alloc_f32(CFM_DIM)?;
+        let mod_wb = arena.alloc_f32(CFM_DIM * 2)?;
+        self.rt
+            .ops
+            .unary_act_f32(batch, t1_row, t1_silu, CFM_DIM, UnaryAct::Silu);
+        self.rt.ops.matmul_f32(
+            batch,
+            t1_silu,
+            self.final_ada_weight.as_slice(),
+            Some(self.final_ada_bias.as_slice()),
+            mod_wb,
+            1,
+            CFM_DIM,
+            CFM_DIM * 2,
+        );
+        let shift = mod_wb.subslice(0, CFM_DIM * 4).map_err(metal_err)?;
+        let scale = mod_wb
+            .subslice(CFM_DIM * 4, CFM_DIM * 4)
+            .map_err(metal_err)?;
 
-        // FinalLayer(h, t1)
-        let mod_wb = linear_bias(&silu(&t1)?, &self.final_ada_weight, &self.final_ada_bias)?;
-        let parts = split_equal(&mod_wb, 2, -1)?;
-        let (Some(shift), Some(scale)) = (parts.first(), parts.get(1)) else {
-            return Err(IndexTtsError::mlx("failed to split FinalLayer modulation"));
-        };
-        let shift = shift.reshape(&[batch, 1, dim])?;
-        let scale = scale.reshape(&[batch, 1, dim])?;
-        let normed = layer_norm(&h, None, None, FINAL_NORM_EPS)?;
-        let mod_h = normed
-            .multiply(&array!(1.0_f32).add(&scale)?)?
-            .add(&shift)?;
-        let final_h = linear_bias(&mod_h, &self.final_linear_weight, &self.final_linear_bias)?;
+        let normed = res_proj;
+        self.rt.ops.layernorm_f32(
+            batch,
+            wn_out,
+            None,
+            None,
+            normed,
+            rows,
+            CFM_DIM,
+            FINAL_NORM_EPS,
+        );
+        self.rt
+            .ops
+            .adaln_modulate_f32(batch, normed, scale, shift, wn_out, 1, rows, CFM_DIM);
+        self.rt.ops.matmul_f32(
+            batch,
+            wn_out,
+            self.final_linear_weight.as_slice(),
+            Some(self.final_linear_bias.as_slice()),
+            normed,
+            rows,
+            CFM_DIM,
+            CFM_DIM,
+        );
+        self.rt.ops.matmul_f32(
+            batch,
+            normed,
+            self.conv2_weight.as_slice(),
+            Some(self.conv2_bias.as_slice()),
+            v_out,
+            rows,
+            CFM_DIM,
+            CFM_IN_CHANNELS,
+        );
 
-        let out = conv1d(&final_h, &self.conv2_weight, 1, 0, 1, 1)?.add(&self.conv2_bias)?;
-        Ok(out.transpose_axes(&[0, 2, 1])?)
+        arena.restore(mark);
+        Ok(())
     }
 
-    /// Runs the 25-step all-GPU Euler ODE solver with Classifier-Free Guidance (CFG).
-    ///
-    /// Static conditioning tensors (`prompt_x`, `cond_projection(cond)`, `style`, `RoPE` frequency
-    /// table, and the prompt-region zero mask) are precomputed once on GPU outside the 25-step
-    /// Euler loop.
-    ///
-    /// # Arguments
-    ///
-    /// * `cat_condition` - Regulated prompt + target semantic conditioning `[1, T_total, 512]`.
-    /// * `ref_mel` - Reference speaker Mel spectrogram `[1, 80, T_ref]`.
-    /// * `style` - Reference speaker `CAMPPlus` style vector `[1, 192]`.
-    /// * `noise_z` - Initial standard normal noise tensor `[1, 80, T_total]`.
-    /// * `n_timesteps` - Number of Euler integration steps (typically `25`).
-    /// * `cfg_rate` - Classifier-Free Guidance rate (typically `0.7`).
+    /// Runs the 25-step all-GPU Euler ODE solver with Classifier-Free Guidance (CFG) on native
+    /// Apple Metal with zero per-step buffer allocations.
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError::Validation`] if input tensor shapes are incompatible or
     /// `n_timesteps == 0`, or [`IndexTtsError::Mlx`] if GPU execution fails.
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::too_many_lines
-    )]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     pub fn solve_euler(
         &self,
-        cat_condition: &Array,
-        ref_mel: &Array,
-        style: &Array,
-        noise_z: &Array,
+        cat_condition: &Tensor,
+        ref_mel: &Tensor,
+        style: &Tensor,
+        noise_z: &Tensor,
         n_timesteps: usize,
         cfg_rate: f32,
-    ) -> Result<Array> {
+    ) -> Result<Tensor> {
         if n_timesteps == 0 {
             return Err(IndexTtsError::validation(
                 "n_timesteps",
                 "n_timesteps must be >= 1",
             ));
         }
-        if cat_condition.ndim() != 3 || cat_condition.dim(0) != 1 {
+        if cat_condition.ndim() != 3 || cat_condition.dim(0) != 1 || cat_condition.dim(2) != CFM_DIM
+        {
             return Err(IndexTtsError::validation(
                 "cat_condition",
                 format!(
@@ -640,112 +1001,255 @@ impl CfmDit {
                 ),
             ));
         }
-        if ref_mel.ndim() != 3 || ref_mel.dim(0) != 1 || ref_mel.dim(1) != CFM_IN_CHANNELS as i32 {
+        if ref_mel.ndim() != 3 || ref_mel.dim(0) != 1 || ref_mel.dim(1) != CFM_IN_CHANNELS {
             return Err(IndexTtsError::validation(
                 "ref_mel",
                 format!("expected [1, 80, T_ref], got shape {:?}", ref_mel.shape()),
             ));
         }
-        if style.ndim() != 2 || style.dim(0) != 1 || style.dim(1) != CFM_STYLE_DIM as i32 {
+        if style.ndim() != 2 || style.dim(0) != 1 || style.dim(1) != CFM_STYLE_DIM {
             return Err(IndexTtsError::validation(
                 "style",
                 format!("expected [1, 192], got shape {:?}", style.shape()),
             ));
         }
 
-        let t_total_i32 = cat_condition.dim(1);
-        let prompt_len_i32 = ref_mel.dim(2);
-        if prompt_len_i32 >= t_total_i32 {
+        let t_total = cat_condition.dim(1);
+        let prompt_len = ref_mel.dim(2);
+        if prompt_len >= t_total {
             return Err(IndexTtsError::validation(
                 "ref_mel",
                 format!(
-                    "ref_mel length ({prompt_len_i32}) must be strictly less than cat_condition \
-                     length ({t_total_i32})"
+                    "ref_mel length ({prompt_len}) must be strictly less than cat_condition \
+                     length ({t_total})"
                 ),
             ));
         }
-        if noise_z.shape() != [1, CFM_IN_CHANNELS as i32, t_total_i32] {
+        if noise_z.shape() != [1, CFM_IN_CHANNELS, t_total] {
             return Err(IndexTtsError::validation(
                 "noise_z",
                 format!(
-                    "expected shape [1, 80, {t_total_i32}], got {:?}",
+                    "expected shape [1, 80, {t_total}], got {:?}",
                     noise_z.shape()
                 ),
             ));
         }
+        let gen_len = t_total - prompt_len;
 
-        let t_total = usize::try_from(t_total_i32).unwrap_or(0);
-        let prompt_len = usize::try_from(prompt_len_i32).unwrap_or(0);
-        let gen_len_i32 = t_total_i32 - prompt_len_i32;
+        // 1. Precompute static CFG tail [2, T_total, 784], RoPE tables, timestep tables, and mask.
+        let tail_dim = CFM_IN_CHANNELS + CFM_DIM + CFM_STYLE_DIM;
+        let ref_mel_host = ref_mel.to_f32_vec()?;
+        let style_host = style.to_f32_vec()?;
+        let cond_proj_pos = {
+            let out = self
+                .rt
+                .ctx
+                .alloc_buffer(t_total * CFM_DIM * 4)
+                .map_err(metal_err)?;
+            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+            self.rt.ops.matmul_f32(
+                &batch,
+                cat_condition.as_slice(),
+                self.cond_proj_weight.as_slice(),
+                Some(self.cond_proj_bias.as_slice()),
+                out.as_slice(),
+                t_total,
+                CFM_DIM,
+                CFM_DIM,
+            );
+            batch.commit_and_wait().map_err(metal_err)?;
+            out.read_vec::<f32>(0, t_total * CFM_DIM)
+                .map_err(metal_err)?
+        };
+        let cond_proj_bias_host = self
+            .cond_proj_bias
+            .read_vec::<f32>(0, CFM_DIM)
+            .map_err(metal_err)?;
 
-        // 1. Precompute static CFG tail [2, T_total, 80 + 512 + 192 = 784]
-        let zeros_gen_mel = zeros::<f32>(&[1, CFM_IN_CHANNELS as i32, gen_len_i32])?;
-        let prompt_x_pos = concatenate(&[ref_mel, &zeros_gen_mel], 2)?;
-        let prompt_x_neg = zeros::<f32>(&[1, CFM_IN_CHANNELS as i32, t_total_i32])?;
-        let prompt_x_cfg_t =
-            concatenate(&[&prompt_x_pos, &prompt_x_neg], 0)?.transpose_axes(&[0, 2, 1])?;
+        let mut static_tail = vec![0.0_f32; 2 * t_total * tail_dim];
+        // Positive branch (b=0): [prompt_x_t(80), cond_proj(512), style(192)]
+        for t in 0..t_total {
+            let row_off = t * tail_dim;
+            if t < prompt_len {
+                for c in 0..CFM_IN_CHANNELS {
+                    if let Some(&v) = ref_mel_host.get(c * prompt_len + t)
+                        && let Some(slot) = static_tail.get_mut(row_off + c)
+                    {
+                        *slot = v;
+                    }
+                }
+            }
+            if let Some(dst) =
+                static_tail.get_mut(row_off + CFM_IN_CHANNELS..row_off + CFM_IN_CHANNELS + CFM_DIM)
+                && let Some(src) = cond_proj_pos.get(t * CFM_DIM..(t + 1) * CFM_DIM)
+            {
+                dst.copy_from_slice(src);
+            }
+            if let Some(dst) =
+                static_tail.get_mut(row_off + CFM_IN_CHANNELS + CFM_DIM..row_off + tail_dim)
+            {
+                dst.copy_from_slice(&style_host);
+            }
+        }
+        // Negative branch (b=1): [zeros(80), cond_proj(zeros)=cond_proj_bias(512), zeros(192)]
+        for t in 0..t_total {
+            let row_off = (t_total + t) * tail_dim;
+            if let Some(dst) =
+                static_tail.get_mut(row_off + CFM_IN_CHANNELS..row_off + CFM_IN_CHANNELS + CFM_DIM)
+            {
+                dst.copy_from_slice(&cond_proj_bias_host);
+            }
+        }
+        let static_tail_buf = self
+            .rt
+            .ctx
+            .buffer_from_slice(&static_tail)
+            .map_err(metal_err)?;
 
-        let zeros_cond = zeros::<f32>(&[1, t_total_i32, CFM_DIM as i32])?;
-        let cond_cfg = concatenate(&[cat_condition, &zeros_cond], 0)?;
-        let cond_proj_cfg = linear_bias(&cond_cfg, &self.cond_proj_weight, &self.cond_proj_bias)?;
+        let (cos_buf, sin_buf) = build_rope_cos_sin(&self.rt, t_total)?;
+        let dt_val = 1.0_f32 / (n_timesteps as f32);
+        let t_vals: Vec<f32> = (0..n_timesteps).map(|s| (s as f32) * dt_val).collect();
+        let t1_table = self.t_embedder.precompute_table(&self.rt, &t_vals)?;
+        let t2_table = self.t_embedder2.precompute_table(&self.rt, &t_vals)?;
 
-        let zeros_style = zeros::<f32>(&[1, CFM_STYLE_DIM as i32])?;
-        let style_cfg = concatenate(&[style, &zeros_style], 0)?;
-        let style_cfg_bcast = broadcast_to(
-            &style_cfg.reshape(&[2, 1, CFM_STYLE_DIM as i32])?,
-            &[2, t_total_i32, CFM_STYLE_DIM as i32],
-        )?;
-
-        let static_tail_cfg =
-            concatenate(&[&prompt_x_cfg_t, &cond_proj_cfg, &style_cfg_bcast], -1)?;
-        static_tail_cfg.eval()?;
-
-        // 2. Precompute prompt-region zero mask [1, 1, T_total]
         let mut mask_vals = vec![1.0_f32; t_total];
         for slot in mask_vals.iter_mut().take(prompt_len) {
             *slot = 0.0_f32;
         }
-        let prompt_mask = Array::from_slice(&mask_vals, &[1, 1, t_total_i32]);
+        let prompt_mask_buf = self
+            .rt
+            .ctx
+            .buffer_from_slice(&mask_vals)
+            .map_err(metal_err)?;
 
-        // 3. 25-step all-GPU Euler integration
-        let dt_val = 1.0_f32 / (n_timesteps as f32);
-        let dt_arr = array!(dt_val);
-        let pos_weight = array!(1.0_f32 + cfg_rate);
-        let neg_weight = array!(cfg_rate);
-
-        let mut x = noise_z.clone();
-        for step in 0..n_timesteps {
-            let t_val = (step as f32) * dt_val;
-            let t_arr = Array::from_slice(&[t_val, t_val], &[2]);
-
-            x = x.multiply(&prompt_mask)?;
-            let x_cfg_t = concatenate(&[&x, &x], 0)?.transpose_axes(&[0, 2, 1])?;
-            let x_merged = concatenate(&[&x_cfg_t, &static_tail_cfg], -1)?;
-
-            let dphi_dt = self.forward_merged(&x_cfg_t, &x_merged, &t_arr)?;
-            let parts = split_equal(&dphi_dt, 2, 0)?;
-            let (Some(pos), Some(neg)) = (parts.first(), parts.get(1)) else {
-                return Err(IndexTtsError::mlx("failed to split CFG pos/neg velocity"));
-            };
-
-            let guided = if cfg_rate > 0.0 {
-                pos.multiply(&pos_weight)?
-                    .subtract(&neg.multiply(&neg_weight)?)?
-            } else {
-                pos.clone()
-            };
-            x = x.add(&guided.multiply(&dt_arr)?)?;
-            if (step + 1) % 5 == 0 {
-                x.eval()?;
-            }
+        // 2. Allocate persistent state `x[T_total, 80]` (time-major) and reusable ScratchArena
+        let x_buf = self
+            .rt
+            .ctx
+            .alloc_buffer(t_total * CFM_IN_CHANNELS * 4)
+            .map_err(metal_err)?;
+        {
+            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+            self.rt.ops.transpose_2d_f32(
+                &batch,
+                noise_z.as_slice(),
+                x_buf.as_slice(),
+                CFM_IN_CHANNELS,
+                t_total,
+            );
+            batch.commit_and_wait().map_err(metal_err)?;
         }
 
-        // 5. Slice generated frames [1, 80, prompt_len..T_total]
-        let generated = x
-            .try_index((.., .., prompt_len_i32..t_total_i32))?
-            .contiguous()?;
-        generated.eval()?;
-        Ok(generated)
+        // Scratch budget per step for B=2, T=t_total:
+        // ~24 * (2*T*512) + 2*(2*T*1536) + (2*T*864) + 32 KB
+        let rows = 2 * t_total;
+        let arena_floats = rows * (CFM_DIM * 24 + CFM_INTERMEDIATE * 3 + CFM_MERGED_IN_DIM * 2);
+        let arena =
+            ScratchArena::new(&self.rt.ctx, arena_floats * 4 + 128 * 1024).map_err(metal_err)?;
+
+        let x_cfg_t = arena.alloc_f32(rows * CFM_IN_CHANNELS)?;
+        let x_merged = arena.alloc_f32(rows * CFM_MERGED_IN_DIM)?;
+        let v_cfg = arena.alloc_f32(rows * CFM_IN_CHANNELS)?;
+        let v_pos = v_cfg
+            .subslice(0, t_total * CFM_IN_CHANNELS * 4)
+            .map_err(metal_err)?;
+        let v_neg = v_cfg
+            .subslice(t_total * CFM_IN_CHANNELS * 4, t_total * CFM_IN_CHANNELS * 4)
+            .map_err(metal_err)?;
+
+        // 3. 25-step Euler ODE loop (1 CommandBatch per 5 steps -> only 5 GPU syncs total!)
+        let chunk_steps = 5_usize;
+        let mut step = 0_usize;
+        while step < n_timesteps {
+            let chunk_end = (step + chunk_steps).min(n_timesteps);
+            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+            for s in step..chunk_end {
+                let t1_row = t1_table
+                    .as_slice()
+                    .subslice(s * CFM_DIM * 4, CFM_DIM * 4)
+                    .map_err(metal_err)?;
+                let t2_row = t2_table
+                    .as_slice()
+                    .subslice(s * CFM_DIM * 4, CFM_DIM * 4)
+                    .map_err(metal_err)?;
+
+                self.rt.ops.broadcast_row_mul_f32(
+                    &batch,
+                    x_buf.as_slice(),
+                    prompt_mask_buf.as_slice(),
+                    x_buf.as_slice(),
+                    t_total,
+                    CFM_IN_CHANNELS,
+                );
+                self.rt.ops.repeat_2x_f32(
+                    &batch,
+                    x_buf.as_slice(),
+                    x_cfg_t,
+                    t_total,
+                    CFM_IN_CHANNELS,
+                    false,
+                );
+                self.rt.ops.concat_last_dim_f32(
+                    &batch,
+                    x_cfg_t,
+                    static_tail_buf.as_slice(),
+                    x_merged,
+                    rows,
+                    CFM_IN_CHANNELS,
+                    tail_dim,
+                );
+                self.encode_step(
+                    &batch,
+                    &arena,
+                    x_cfg_t,
+                    x_merged,
+                    t1_row,
+                    t2_row,
+                    cos_buf.as_slice(),
+                    sin_buf.as_slice(),
+                    v_cfg,
+                    t_total,
+                )?;
+                self.rt.ops.cfm_cfg_euler_step_f32(
+                    &batch,
+                    x_buf.as_slice(),
+                    v_pos,
+                    v_neg,
+                    t_total * CFM_IN_CHANNELS,
+                    dt_val,
+                    cfg_rate,
+                );
+            }
+            batch.commit_and_wait().map_err(metal_err)?;
+            step = chunk_end;
+        }
+
+        // 4. Slice generated frames [prompt_len..t_total, 80] and transpose to [1, 80, gen_len]
+        let out_buf = self
+            .rt
+            .ctx
+            .alloc_buffer(CFM_IN_CHANNELS * gen_len * 4)
+            .map_err(metal_err)?;
+        let gen_slice = x_buf
+            .as_slice()
+            .subslice(
+                prompt_len * CFM_IN_CHANNELS * 4,
+                gen_len * CFM_IN_CHANNELS * 4,
+            )
+            .map_err(metal_err)?;
+        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+        self.rt.ops.transpose_2d_f32(
+            &batch,
+            gen_slice,
+            out_buf.as_slice(),
+            gen_len,
+            CFM_IN_CHANNELS,
+        );
+        batch.commit_and_wait().map_err(metal_err)?;
+        Ok(Tensor::from_f32_buffer(
+            out_buf,
+            vec![1, CFM_IN_CHANNELS, gen_len],
+        ))
     }
 }
 
@@ -781,47 +1285,56 @@ mod tests {
         let Ok(dit) = dit_res else {
             return;
         };
-
-        let cat_condition = extract_array(&st, "cat_condition");
-        let ref_mel = extract_array(&st, "ref_mel");
-        let style = extract_array(&st, "style");
-        let cfm_noise_z = extract_array(&st, "cfm_noise_z");
-        let (expected_shape, expected_mel) = extract_f32(&st, "generated_mel");
-
-        let mel_res = dit.solve_euler(&cat_condition, &ref_mel, &style, &cfm_noise_z, 25, 0.7);
-        assert!(mel_res.is_ok());
-        let Ok(mel) = mel_res else {
+        let Ok(rt) = CoreMetal::shared() else {
             return;
         };
 
-        let expected_shape_i32: Vec<i32> = expected_shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-        assert_eq!(mel.shape(), expected_shape_i32.as_slice());
+        let (prompt_cond_shape, prompt_cond) = extract_f32(&st, "prompt_condition");
+        let (infer_cond_shape, infer_cond) = extract_f32(&st, "cond_infer");
+        let (ref_mel_shape, ref_mel_data) = extract_f32(&st, "ref_mel");
+        let (style_shape, style_data) = extract_f32(&st, "style");
+        let (noise_shape, noise_data) = extract_f32(&st, "noise_z");
+        let (expected_mel_shape, expected_mel) = extract_f32(&st, "generated_mel");
 
-        let rust_mel = mel.try_as_slice::<f32>().unwrap_or(&[]);
-        let (cos, _max_diff) = cosine_similarity_and_max_diff(rust_mel, &expected_mel);
-        let rel_rmse = compute_relative_rmse(rust_mel, &expected_mel);
-        assert!(
-            cos >= 0.999_5,
-            "CP-13 generated_mel cosine similarity {cos} < 0.9995"
-        );
-        assert!(
-            rel_rmse < 3e-3,
-            "CP-13 generated_mel relative RMSE {rel_rmse} >= 3e-3"
-        );
-    }
+        let t_total = prompt_cond_shape.get(1).copied().unwrap_or(0)
+            + infer_cond_shape.get(1).copied().unwrap_or(0);
+        let mut cat_data = Vec::with_capacity(prompt_cond.len() + infer_cond.len());
+        cat_data.extend_from_slice(&prompt_cond);
+        cat_data.extend_from_slice(&infer_cond);
 
-    fn compute_relative_rmse(a: &[f32], b: &[f32]) -> f64 {
-        let mut diff_sq = 0.0_f64;
-        let mut ref_sq = 0.0_f64;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            let d = f64::from(x) - f64::from(y);
-            diff_sq += d * d;
-            ref_sq += f64::from(y) * f64::from(y);
+        let Ok(cat_cond) = Tensor::from_f32_slice(&rt, &cat_data, &[1, t_total, CFM_DIM]) else {
+            return;
+        };
+        let Ok(ref_mel) = Tensor::from_f32_slice(&rt, &ref_mel_data, &ref_mel_shape) else {
+            return;
+        };
+        let Ok(style) = Tensor::from_f32_slice(&rt, &style_data, &style_shape) else {
+            return;
+        };
+        let Ok(noise_z) = Tensor::from_f32_slice(&rt, &noise_data, &noise_shape) else {
+            return;
+        };
+
+        let out_res = dit.solve_euler(&cat_cond, &ref_mel, &style, &noise_z, 25, 0.7);
+        assert!(
+            out_res.is_ok(),
+            "CfmDit solve_euler error: {:?}",
+            out_res.err()
+        );
+        if let Ok(out) = out_res {
+            assert_eq!(out.shape(), expected_mel_shape.as_slice());
+            let rust_vals = out.to_f32_vec().unwrap_or_default();
+            assert_eq!(rust_vals.len(), expected_mel.len());
+            let (cos, max_diff) = cosine_similarity_and_max_diff(&rust_vals, &expected_mel);
+            assert!(
+                cos >= 0.999_5,
+                "CP-13 generated_mel cosine similarity {cos} < 0.9995"
+            );
+            assert!(
+                max_diff < 5e-2,
+                "CP-13 generated_mel max_abs_diff {max_diff} >= 5e-2"
+            );
         }
-        (diff_sq / ref_sq.max(1e-12)).sqrt()
     }
 
     fn extract_f32(st: &SafeTensors<'_>, name: &str) -> (Vec<usize>, Vec<f32>) {
@@ -833,14 +1346,5 @@ mod tests {
             out.push(f32::from_le_bytes(b));
         }
         (view.shape().to_vec(), out)
-    }
-
-    fn extract_array(st: &SafeTensors<'_>, name: &str) -> Array {
-        let (shape, data) = extract_f32(st, name);
-        let shape_i32: Vec<i32> = shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-        Array::from_slice(&data, &shape_i32)
     }
 }

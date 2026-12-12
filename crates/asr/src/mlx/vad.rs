@@ -1,22 +1,17 @@
-//! FSMN-VAD on MLX: a 4-block causal FSMN that scores every 10 ms frame as speech or silence,
-//! the `FunASR` end-point state machine that turns frame scores into speech spans, and a
-//! splitter that cuts spans longer than a limit at their quietest moment.
+//! FSMN-VAD on native Apple Metal: a 4-block causal FSMN that scores every 10 ms frame as speech
+//! or silence, the `FunASR` end-point state machine that turns frame scores into speech spans, and
+//! a splitter that cuts spans longer than a limit at their quietest moment.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use mlx_rs::{
-    Array, Dtype,
-    nn::relu,
-    ops::{indexing::IndexOp, softmax_axis},
-    transforms::eval,
-};
+use index_tts_metal_runtime::{ScratchArena, ops::UnaryAct};
 
 use super::{
     frontend::{Cmvn, lfr_rows},
     gguf::Gguf,
-    layers::{Fsmn, Linear, host_f32},
+    layers::{AsrMetal, Fsmn, Linear, host_f32},
 };
-use crate::error::{AsrError, Result};
+use crate::error::Result;
 
 /// Seconds per VAD frame.
 pub const VAD_FRAME_SECS: f32 = 0.01;
@@ -24,8 +19,6 @@ pub const VAD_FRAME_SECS: f32 = 0.01;
 /// blocks see 4 × 19 frames back).
 const CHUNK_FRAMES: usize = 6_000;
 const CONTEXT_FRAMES: usize = 96;
-/// Dtype of the VAD computation (its scores are thresholded, so it stays in `float32`).
-const VAD_DTYPE: Dtype = Dtype::Float32;
 
 #[derive(Debug)]
 struct VadLayer {
@@ -34,9 +27,10 @@ struct VadLayer {
     affine: Linear,
 }
 
-/// The loaded FSMN-VAD model.
+/// The loaded FSMN-VAD model on native Apple Metal.
 #[derive(Debug)]
 pub struct FsmnVad {
+    rt: Arc<AsrMetal>,
     cmvn: Cmvn,
     in_linear1: Linear,
     in_linear2: Linear,
@@ -54,18 +48,18 @@ impl FsmnVad {
     ///
     /// Returns [`AsrError::ModelUnavailable`] for a missing or malformed file.
     pub fn load(path: &Path) -> Result<Self> {
+        let rt = AsrMetal::shared()?;
         let gguf = Gguf::open(path)?;
-        let linear = |name: &str, bias: bool| Linear::load_as(&gguf, name, bias, VAD_DTYPE);
+        let linear = |name: &str, bias: bool| Linear::load(&gguf, name, bias, &rt);
         let layers = (0..gguf.usize("vad.fsmn_layers")?)
             .map(|i| {
                 let prefix = format!("encoder.fsmn.{i}");
                 Ok(VadLayer {
                     linear: linear(&format!("{prefix}.linear.linear"), false)?,
-                    fsmn: Fsmn::load_as(
+                    fsmn: Fsmn::load_causal(
                         &gguf,
                         &format!("{prefix}.fsmn_block.conv_left.weight"),
-                        VAD_DTYPE,
-                        true,
+                        &rt,
                     )?,
                     affine: linear(&format!("{prefix}.affine.linear"), true)?,
                 })
@@ -83,6 +77,7 @@ impl FsmnVad {
             out_linear2: linear("encoder.out_linear2.linear", true)?,
             lfr_m: gguf.usize("vad.lfr_m")?,
             lfr_n: gguf.usize("vad.lfr_n")?,
+            rt,
         })
     }
 
@@ -101,36 +96,79 @@ impl FsmnVad {
             let from = start.saturating_sub(CONTEXT_FRAMES);
             let mut feats = lfr_rows(fbank, frames, self.lfr_m, self.lfr_n, from..end);
             self.cmvn.apply(&mut feats);
-            let len = i32::try_from(end - from).unwrap_or(i32::MAX);
-            let dim = i32::try_from(self.cmvn.dim()).unwrap_or(i32::MAX);
-            let x = Array::from_slice(&feats, &[1, len, dim]);
-            let silence = self.silence(&x)?;
-            eval([&silence])?;
-            let silence: &[f32] = silence
-                .try_as_slice()
-                .map_err(|err| AsrError::Inference(err.to_string()))?;
-            probs.extend(silence.iter().skip(start - from).map(|s| 1.0 - s));
+            let len = end - from;
+            let silence = self.silence(&feats, len)?;
+            probs.extend(silence.into_iter().skip(start - from).map(|s| 1.0 - s));
             start = end;
         }
         Ok(probs)
     }
 
-    /// Silence-class probability `[time]` of features `[1, time, 400]`.
-    fn silence(&self, x: &Array) -> Result<Array> {
-        let mut h = self.in_linear2.forward(&self.in_linear1.forward(x)?)?;
-        h = relu(&h)?;
-        for layer in &self.layers {
-            let projected = layer.linear.forward(&h)?;
-            h = relu(
-                &layer
-                    .affine
-                    .forward(&layer.fsmn.forward(&projected, None)?)?,
-            )?;
+    /// Silence-class probability `[time]` of features `[1, time, in_dim]` in one `CommandBatch`.
+    fn silence(&self, feats: &[f32], time: usize) -> Result<Vec<f32>> {
+        if time == 0 {
+            return Ok(Vec::new());
         }
-        let logits = self.out_linear2.forward(&self.out_linear1.forward(&h)?)?;
-        Ok(softmax_axis(&logits, -1, None)?
-            .index((0, .., 0))
-            .contiguous()?)
+        let d_in1 = self.in_linear1.out_features();
+        let d_h = self.in_linear2.out_features();
+        let d_proj = self.layers.first().map_or(d_h, |l| l.linear.out_features());
+        let d_out1 = self.out_linear1.out_features();
+        let d_logits = self.out_linear2.out_features();
+
+        let x_buf = self.rt.ctx.buffer_from_slice(feats)?;
+        let logits_buf = self.rt.ctx.alloc_buffer(time * d_logits * 4)?;
+        let scratch_elems = time
+            .saturating_mul(d_in1 + d_h * 2 + d_proj * 2 + d_out1)
+            .saturating_add(4096);
+        let arena = ScratchArena::new(&self.rt.ctx, scratch_elems * 4)?;
+        let h_in1 = arena.alloc_f32(time * d_in1)?;
+        let h_a = arena.alloc_f32(time * d_h)?;
+        let h_b = arena.alloc_f32(time * d_h)?;
+        let proj = arena.alloc_f32(time * d_proj)?;
+        let mem = arena.alloc_f32(time * d_proj)?;
+        let o1 = arena.alloc_f32(time * d_out1)?;
+
+        let batch = self.rt.ctx.begin_batch()?;
+        self.in_linear1
+            .encode(&self.rt, &batch, x_buf.as_slice(), h_in1, time);
+        self.in_linear2.encode(&self.rt, &batch, h_in1, h_a, time);
+        self.rt
+            .ops
+            .unary_act_f32(&batch, h_a, h_a, time * d_h, UnaryAct::Relu);
+
+        let mut cur_is_a = true;
+        for layer in &self.layers {
+            let (src, dst) = if cur_is_a { (h_a, h_b) } else { (h_b, h_a) };
+            layer.linear.encode(&self.rt, &batch, src, proj, time);
+            layer
+                .fsmn
+                .encode(&self.rt, &batch, &arena, proj, None, mem, 1, time)?;
+            layer.affine.encode(&self.rt, &batch, mem, dst, time);
+            self.rt
+                .ops
+                .unary_act_f32(&batch, dst, dst, time * d_h, UnaryAct::Relu);
+            cur_is_a = !cur_is_a;
+        }
+        let final_h = if cur_is_a { h_a } else { h_b };
+        self.out_linear1.encode(&self.rt, &batch, final_h, o1, time);
+        self.out_linear2
+            .encode(&self.rt, &batch, o1, logits_buf.as_slice(), time);
+        batch.commit_and_wait()?;
+
+        let all = logits_buf.as_typed_slice::<f32>(time * d_logits)?;
+        let mut silence = Vec::with_capacity(time);
+        for row in all.chunks_exact(d_logits) {
+            let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = row.iter().map(|&v| (v - max_v).exp()).sum();
+            let s0 = row.first().copied().unwrap_or(max_v);
+            let p_sil = if sum > 0.0 {
+                (s0 - max_v).exp() / sum
+            } else {
+                0.0
+            };
+            silence.push(p_sil);
+        }
+        Ok(silence)
     }
 }
 

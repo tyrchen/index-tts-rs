@@ -681,9 +681,9 @@ async fn dispatch(
         #[cfg(feature = "asr")]
         Request::Listen { job } => {
             spawn_job(shared, tx, id, jobs, tasks, |shared, _| async move {
-                listen(&shared, *job)
-                    .await
-                    .map(|r| Response::Heard(Box::new(r)))
+                listen(&shared, *job).await.map(|r| Response::Heard {
+                    result: Box::new(r),
+                })
             })
             .await;
         }

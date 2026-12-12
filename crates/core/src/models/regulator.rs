@@ -1,16 +1,18 @@
 //! Length Regulator (`raw/length_regulator.safetensors`) for nearest-neighbor duration
-//! interpolation and 4-block Conv1d + `GroupNorm` + Mish refinement.
+//! interpolation and 4-block Conv1d + `GroupNorm(1)` + Mish refinement on native Apple Metal.
 //!
 //! Converts `w2v-bert-2.0` or `SemanticCodec` `[B, T_in, 1024]` features into `[B, T_out, 512]`
 //! frame-aligned conditioning tensors for the CFM `DiT` estimator.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use mlx_rs::{Array, fast::layer_norm, nn::mish, ops::conv1d};
+use index_tts_metal_runtime::{MetalBuffer, ScratchArena};
 
 use crate::{
     error::{IndexTtsError, Result},
-    models::{FilteredWeights, ModelWeightKind, SafeTensorsLoader},
+    models::{
+        CoreMetal, FilteredWeights, ModelWeightKind, SafeTensorsLoader, Tensor, metal::metal_err,
+    },
 };
 
 /// Input feature dimension (`1024`).
@@ -27,8 +29,7 @@ const BLOCK_POSITIONS: [usize; LR_NUM_BLOCKS] = [0, 3, 6, 9];
 /// Computes nearest-neighbor interpolation source indices mapping `t_in` frames to `t_out` frames.
 ///
 /// Matches `torch.nn.functional.interpolate(..., size=t_out, mode="nearest")` using `f64`
-/// precision:
-/// `src_idx[dst] = min(floor(dst * (t_in / t_out)), t_in - 1)`.
+/// precision: `src_idx[dst] = min(floor(dst * (t_in / t_out)), t_in - 1)`.
 ///
 /// # Examples
 ///
@@ -60,38 +61,21 @@ pub fn nearest_expand_indices(t_in: usize, t_out: usize) -> Vec<i32> {
 
 #[derive(Debug, Clone)]
 struct RegulatorBlock {
-    conv_weight: Array,
-    conv_bias: Array,
-    norm_weight: Array,
-    norm_bias: Array,
+    conv_weight: Arc<MetalBuffer>,
+    conv_bias: Arc<MetalBuffer>,
+    norm_weight: Arc<MetalBuffer>,
+    norm_bias: Arc<MetalBuffer>,
 }
 
-impl RegulatorBlock {
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let h = conv1d(x, &self.conv_weight, 1, 1, 1, 1)?.add(&self.conv_bias)?;
-        let h = pytorch_group_norm_1(&h, &self.norm_weight, &self.norm_bias, LR_NORM_EPS)?;
-        Ok(mish(&h)?)
-    }
-}
-
-/// Evaluates `nn.GroupNorm(1, C, eps, pytorch_compatible=True)` on a `[B, T, C]` tensor.
-fn pytorch_group_norm_1(x: &Array, weight: &Array, bias: &Array, eps: f32) -> Result<Array> {
-    let batch = x.dim(0);
-    let time = x.dim(1);
-    let channels = x.dim(2);
-    let flat = x.reshape(&[batch, 1, -1])?;
-    let normed = layer_norm(&flat, None, None, eps)?.reshape(&[batch, time, channels])?;
-    Ok(normed.multiply(weight)?.add(bias)?)
-}
-
-/// MLX Length Regulator model (`raw/length_regulator.safetensors`).
+/// Native Metal Length Regulator model (`raw/length_regulator.safetensors`).
 #[derive(Debug, Clone)]
 pub struct LengthRegulator {
-    content_in_weight: Array,
-    content_in_bias: Array,
+    rt: Arc<CoreMetal>,
+    content_in_weight: Arc<MetalBuffer>,
+    content_in_bias: Arc<MetalBuffer>,
     blocks: Vec<RegulatorBlock>,
-    final_conv_weight: Array,
-    final_conv_bias: Array,
+    final_conv_weight: Arc<MetalBuffer>,
+    final_conv_bias: Arc<MetalBuffer>,
 }
 
 impl LengthRegulator {
@@ -101,43 +85,39 @@ impl LengthRegulator {
     ///
     /// Returns [`IndexTtsError::WeightLoad`] if any required tensor is missing or has an
     /// unexpected shape.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use index_tts_rs_core::models::{
-    ///     LengthRegulator, ModelWeightKind, SafeTensorsLoader, resolve_model_dir,
-    /// };
-    ///
-    /// if let Ok(dir) = resolve_model_dir(None, "yunfengwang/IndexTTS-2.5-mlx") {
-    ///     let weights = SafeTensorsLoader::load_from_path(
-    ///         ModelWeightKind::LengthRegulator,
-    ///         dir.join("raw/length_regulator.safetensors"),
-    ///     )?;
-    ///     let lr = LengthRegulator::from_weights(&weights)?;
-    ///     assert_eq!(lr.num_blocks(), 4);
-    /// }
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
     pub fn from_weights(weights: &FilteredWeights) -> Result<Self> {
-        let content_in_weight = weights
-            .tensor_array_shaped("content_in_proj.weight", &[LR_CHANNELS, LR_IN_CHANNELS])?;
+        let rt = CoreMetal::shared()?;
+        let content_in_weight = weights.tensor_metal_shaped(
+            "content_in_proj.weight",
+            &[LR_CHANNELS, LR_IN_CHANNELS],
+            &rt,
+        )?;
         let content_in_bias =
-            weights.tensor_array_shaped("content_in_proj.bias", &[LR_CHANNELS])?;
+            weights.tensor_metal_shaped("content_in_proj.bias", &[LR_CHANNELS], &rt)?;
 
         let mut blocks = Vec::with_capacity(LR_NUM_BLOCKS);
         for pos in BLOCK_POSITIONS {
-            let conv_weight = weights.tensor_array_shaped(
+            let conv_weight = weights.tensor_metal_shaped(
                 &format!("model.layers.{pos}.weight"),
                 &[LR_CHANNELS, 3, LR_CHANNELS],
+                &rt,
             )?;
-            let conv_bias =
-                weights.tensor_array_shaped(&format!("model.layers.{pos}.bias"), &[LR_CHANNELS])?;
+            let conv_bias = weights.tensor_metal_shaped(
+                &format!("model.layers.{pos}.bias"),
+                &[LR_CHANNELS],
+                &rt,
+            )?;
             let norm_pos = pos + 1;
-            let norm_weight = weights
-                .tensor_array_shaped(&format!("model.layers.{norm_pos}.weight"), &[LR_CHANNELS])?;
-            let norm_bias = weights
-                .tensor_array_shaped(&format!("model.layers.{norm_pos}.bias"), &[LR_CHANNELS])?;
+            let norm_weight = weights.tensor_metal_shaped(
+                &format!("model.layers.{norm_pos}.weight"),
+                &[LR_CHANNELS],
+                &rt,
+            )?;
+            let norm_bias = weights.tensor_metal_shaped(
+                &format!("model.layers.{norm_pos}.bias"),
+                &[LR_CHANNELS],
+                &rt,
+            )?;
             blocks.push(RegulatorBlock {
                 conv_weight,
                 conv_bias,
@@ -146,12 +126,16 @@ impl LengthRegulator {
             });
         }
 
-        let final_conv_weight = weights
-            .tensor_array_shaped("model.layers.12.weight", &[LR_CHANNELS, 1, LR_CHANNELS])?;
+        let final_conv_weight = weights.tensor_metal_shaped(
+            "model.layers.12.weight",
+            &[LR_CHANNELS, 1, LR_CHANNELS],
+            &rt,
+        )?;
         let final_conv_bias =
-            weights.tensor_array_shaped("model.layers.12.bias", &[LR_CHANNELS])?;
+            weights.tensor_metal_shaped("model.layers.12.bias", &[LR_CHANNELS], &rt)?;
 
         Ok(Self {
+            rt,
             content_in_weight,
             content_in_bias,
             blocks,
@@ -176,28 +160,15 @@ impl LengthRegulator {
         self.blocks.len()
     }
 
-    /// Projects and interpolates `[B, T_in, 1024]` features to `[B, target_len, 512]`.
+    /// Projects and interpolates `[B, T_in, 1024]` features to `[B, target_len, 512]` in one
+    /// native Metal `CommandBatch`.
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError::Validation`] if `x` is not 3D `[B, T_in, 1024]` or `target_len ==
     /// 0`, or [`IndexTtsError::Mlx`] if GPU execution fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use mlx_rs::Array;
-    /// use index_tts_rs_core::models::{LengthRegulator, resolve_model_dir};
-    ///
-    /// if let Ok(dir) = resolve_model_dir(None, "yunfengwang/IndexTTS-2.5-mlx") {
-    ///     let lr = LengthRegulator::load_from_path(dir.join("raw/length_regulator.safetensors"))?;
-    ///     let x = Array::zeros::<f32>(&[1, 10, 1024])?;
-    ///     let y = lr.forward(&x, 17)?;
-    ///     assert_eq!(y.shape(), &[1, 17, 512]);
-    /// }
-    /// # Ok::<(), index_tts_rs_core::error::IndexTtsError>(())
-    /// ```
-    pub fn forward(&self, x: &Array, target_len: usize) -> Result<Array> {
+    #[allow(clippy::too_many_lines)]
+    pub fn forward(&self, x: &Tensor, target_len: usize) -> Result<Tensor> {
         if x.ndim() != 3 {
             return Err(IndexTtsError::validation(
                 "x",
@@ -207,18 +178,19 @@ impl LengthRegulator {
                 ),
             ));
         }
-        let t_in_i32 = x.dim(1);
-        let c_in_i32 = x.dim(2);
-        if t_in_i32 <= 0 {
+        let b = x.dim(0);
+        let t_in = x.dim(1);
+        let c_in = x.dim(2);
+        if b == 0 || t_in == 0 {
             return Err(IndexTtsError::validation(
                 "x",
-                format!("input sequence length must be positive, got {t_in_i32}"),
+                format!("batch and input sequence length must be positive, got [{b}, {t_in}]"),
             ));
         }
-        if usize::try_from(c_in_i32).unwrap_or(0) != LR_IN_CHANNELS {
+        if c_in != LR_IN_CHANNELS {
             return Err(IndexTtsError::validation(
                 "x",
-                format!("expected {LR_IN_CHANNELS} input channels, got {c_in_i32}"),
+                format!("expected {LR_IN_CHANNELS} input channels, got {c_in}"),
             ));
         }
         if target_len == 0 {
@@ -228,27 +200,127 @@ impl LengthRegulator {
             ));
         }
 
-        let t_in = usize::try_from(t_in_i32).unwrap_or(0);
-        let mut h = x
-            .matmul(self.content_in_weight.t())?
-            .add(&self.content_in_bias)?;
+        let max_rows = b * t_in.max(target_len);
+        let arena_bytes = (max_rows * LR_CHANNELS * 3 * 4).saturating_add(16 * 1024);
+        let arena = ScratchArena::new(&self.rt.ctx, arena_bytes).map_err(metal_err)?;
+        let proj = arena.alloc_f32(b * t_in * LR_CHANNELS)?;
+        let buf_a = arena.alloc_f32(b * target_len * LR_CHANNELS)?;
+        let buf_b = arena.alloc_f32(b * target_len * LR_CHANNELS)?;
+        let out_buf = self
+            .rt
+            .ctx
+            .alloc_buffer(b * target_len * LR_CHANNELS * 4)
+            .map_err(metal_err)?;
 
-        if t_in != target_len {
-            let indices = nearest_expand_indices(t_in, target_len);
-            let target_len_i32 = i32::try_from(target_len).map_err(|_| {
-                IndexTtsError::validation("target_len", "target_len exceeds i32::MAX")
-            })?;
-            let idx_arr = Array::from_slice(&indices, &[target_len_i32]);
-            h = h.take_axis(&idx_arr, 1)?;
-        }
+        let idx_buf = if t_in == target_len {
+            None
+        } else {
+            let base = nearest_expand_indices(t_in, target_len);
+            let mut full_idx = Vec::with_capacity(b * target_len);
+            for bi in 0..b {
+                let offset = i32::try_from(bi * t_in).unwrap_or(0);
+                full_idx.extend(base.iter().map(|&idx| idx + offset));
+            }
+            Some(
+                self.rt
+                    .ctx
+                    .buffer_from_slice(&full_idx)
+                    .map_err(metal_err)?,
+            )
+        };
 
+        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+        let cur_in = if let Some(ref idx_b) = idx_buf {
+            self.rt.ops.matmul_f32(
+                &batch,
+                x.as_slice(),
+                self.content_in_weight.as_slice(),
+                Some(self.content_in_bias.as_slice()),
+                proj,
+                b * t_in,
+                LR_IN_CHANNELS,
+                LR_CHANNELS,
+            );
+            self.rt.ops.embedding_gather_f32(
+                &batch,
+                proj,
+                idx_b.as_slice(),
+                buf_a,
+                b * target_len,
+                LR_CHANNELS,
+                b * t_in,
+            );
+            buf_a
+        } else {
+            self.rt.ops.matmul_f32(
+                &batch,
+                x.as_slice(),
+                self.content_in_weight.as_slice(),
+                Some(self.content_in_bias.as_slice()),
+                buf_a,
+                b * target_len,
+                LR_IN_CHANNELS,
+                LR_CHANNELS,
+            );
+            buf_a
+        };
+
+        let h = cur_in;
         for block in &self.blocks {
-            h = block.forward(&h)?;
+            // Conv1d(k=3, pad=1) -> GroupNorm(1) + Mish
+            let tmp = if h.offset() == buf_a.offset() {
+                buf_b
+            } else {
+                buf_a
+            };
+            self.rt.audio.conv1d_f32(
+                &batch,
+                h,
+                block.conv_weight.as_slice(),
+                Some(block.conv_bias.as_slice()),
+                tmp,
+                b,
+                target_len,
+                target_len,
+                LR_CHANNELS,
+                LR_CHANNELS,
+                3,
+                1,
+                1,
+                1,
+                1,
+            );
+            self.rt.ops.groupnorm1_f32(
+                &batch,
+                tmp,
+                block.norm_weight.as_slice(),
+                block.norm_bias.as_slice(),
+                h,
+                b,
+                target_len,
+                LR_CHANNELS,
+                LR_NORM_EPS,
+                true,
+            );
         }
 
-        let out = conv1d(&h, &self.final_conv_weight, 1, 0, 1, 1)?.add(&self.final_conv_bias)?;
-        out.eval()?;
-        Ok(out)
+        // Final Conv1d(k=1) == Matmul
+        self.rt.ops.matmul_f32(
+            &batch,
+            h,
+            self.final_conv_weight.as_slice(),
+            Some(self.final_conv_bias.as_slice()),
+            out_buf.as_slice(),
+            b * target_len,
+            LR_CHANNELS,
+            LR_CHANNELS,
+        );
+
+        batch.commit_and_wait().map_err(metal_err)?;
+        Ok(Tensor::from_f32_buffer(
+            out_buf,
+            vec![b, target_len, LR_CHANNELS],
+        ))
     }
 }
 
@@ -318,26 +390,20 @@ mod tests {
         let (expected_shape, expected_prompt) = extract_f32(&st, "prompt_condition");
         let target_len = expected_shape.get(1).copied().unwrap_or(172);
 
-        let shape_i32: Vec<i32> = spk_shape
-            .iter()
-            .map(|&d| i32::try_from(d).unwrap_or(0))
-            .collect();
-        let x = Array::from_slice(&spk_data, &shape_i32);
+        let Ok(rt) = CoreMetal::shared() else {
+            return;
+        };
+        let Ok(x) = Tensor::from_f32_slice(&rt, &spk_data, &spk_shape) else {
+            return;
+        };
 
         let out_res = lr.forward(&x, target_len);
         assert!(out_res.is_ok());
         if let Ok(out) = out_res {
-            assert_eq!(
-                out.shape(),
-                &[
-                    1,
-                    i32::try_from(target_len).unwrap_or(0),
-                    i32::try_from(LR_CHANNELS).unwrap_or(0)
-                ]
-            );
-            let rust_vals = out.try_as_slice::<f32>().unwrap_or(&[]);
+            assert_eq!(out.shape(), &[1, target_len, LR_CHANNELS]);
+            let rust_vals = out.to_f32_vec().unwrap_or_default();
             assert_eq!(rust_vals.len(), expected_prompt.len());
-            let (cos, max_diff) = cosine_similarity_and_max_diff(rust_vals, &expected_prompt);
+            let (cos, max_diff) = cosine_similarity_and_max_diff(&rust_vals, &expected_prompt);
             assert!(
                 cos >= 0.999_9,
                 "CP-09 prompt_condition cosine similarity {cos} < 0.9999"

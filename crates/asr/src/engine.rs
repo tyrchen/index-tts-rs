@@ -374,7 +374,8 @@ struct Recognition {
 impl Worker {
     fn run(mut self, cmd_rx: &Receiver<Command>) {
         while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
+            let mut should_break = false;
+            index_tts_metal_runtime::with_autoreleasepool(|| match cmd {
                 Command::Transcribe {
                     files,
                     samples,
@@ -408,8 +409,11 @@ impl Worker {
                 }
                 Command::Shutdown { reply } => {
                     let _ = reply.send(());
-                    break;
+                    should_break = true;
                 }
+            });
+            if should_break {
+                break;
             }
         }
     }
