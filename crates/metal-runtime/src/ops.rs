@@ -101,6 +101,7 @@ pub struct MetalOps {
     sdpa_causal_kv_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     gpt_head_attn_weights_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     sdpa_full_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    sdpa_full_d64_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     rel_key_attn_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     rel_pos_attn_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dummy_buf: MetalBuffer,
@@ -163,6 +164,7 @@ impl MetalOps {
             sdpa_causal_kv_f32: ctx.pipeline("sdpa_causal_kv_f32")?,
             gpt_head_attn_weights_f32: ctx.pipeline("gpt_head_attn_weights_f32")?,
             sdpa_full_f32: ctx.pipeline("sdpa_full_f32")?,
+            sdpa_full_d64_f32: ctx.pipeline("sdpa_full_d64_f32")?,
             rel_key_attn_f32: ctx.pipeline("rel_key_attn_f32")?,
             rel_pos_attn_f32: ctx.pipeline("rel_pos_attn_f32")?,
             dummy_buf: ctx.alloc_buffer(64)?,
@@ -1043,7 +1045,12 @@ impl MetalOps {
             return;
         }
         let has_bias = u32::from(key_bias.is_some());
-        batch.set_pipeline(&self.sdpa_full_f32);
+        let use_tiled_d64 = head_dim == 64 && l_q >= 8;
+        batch.set_pipeline(if use_tiled_d64 {
+            &self.sdpa_full_d64_f32
+        } else {
+            &self.sdpa_full_f32
+        });
         batch.set_slice(0, q);
         batch.set_slice(1, k);
         batch.set_slice(2, v);
@@ -1057,7 +1064,11 @@ impl MetalOps {
         batch.set_bytes(10, &(head_dim as u32));
         batch.set_bytes(11, &scale);
         batch.set_bytes(12, &has_bias);
-        batch.dispatch_threadgroups((num_heads, l_q, b), (32, 1, 1));
+        if use_tiled_d64 {
+            batch.dispatch_threadgroups((num_heads, l_q.div_ceil(8), b), (32, 8, 1));
+        } else {
+            batch.dispatch_threadgroups((num_heads, l_q, b), (32, 1, 1));
+        }
     }
 
     /// Fused online-softmax Relative-Key Self-Attention for `SemanticModel` (`w2v-bert-2.0`).

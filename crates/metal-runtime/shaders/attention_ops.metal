@@ -297,6 +297,110 @@ kernel void sdpa_full_f32(
     }
 }
 
+/// Shared-memory tiled bidirectional / cross MHA/GQA SDPA in FP32 for `head_dim == 64`.
+/// Cooperatively loads `BK=16` keys and values into threadgroup memory and reuses them across
+/// `BQ=8` queries simultaneously (`8x` DRAM bandwidth reduction vs `sdpa_full_f32`).
+/// Grid: `(H_q, ceil(L_q / 8), B)` threadgroups, Threadgroup: `(32, 8, 1)`.
+kernel void sdpa_full_d64_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* key_bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant uint& batch [[buffer(5)]],
+    constant uint& l_q [[buffer(6)]],
+    constant uint& l_k [[buffer(7)]],
+    constant uint& num_heads [[buffer(8)]],
+    constant uint& num_kv_heads [[buffer(9)]],
+    constant uint& head_dim [[buffer(10)]],
+    constant float& scale [[buffer(11)]],
+    constant uint& has_bias [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]]
+) {
+    constexpr uint BQ = 8;
+    constexpr uint BK = 16;
+    constexpr uint D = 64;
+
+    uint head = tgid.x;
+    uint q_base = tgid.y * BQ;
+    uint b = tgid.z;
+    if (head >= num_heads || b >= batch) return;
+
+    uint lane = tid.x;
+    uint sg = tid.y;
+    uint tid_flat = sg * 32u + lane;
+    uint q_pos = q_base + sg;
+    bool valid_q = (q_pos < l_q);
+
+    uint kv_head = head / (num_heads / num_kv_heads);
+    uint q_row_stride = num_heads * D;
+    uint kv_row_stride = num_kv_heads * D;
+    ulong b_q_base = ulong(b) * ulong(l_q) * ulong(q_row_stride);
+    ulong b_kv_base = ulong(b) * ulong(l_k) * ulong(kv_row_stride);
+    device const float* bias_row = key_bias + ulong(b) * ulong(l_k);
+
+    float q0 = 0.0f;
+    float q1 = 0.0f;
+    if (valid_q) {
+        device const float* q_ptr = q + b_q_base + ulong(q_pos) * ulong(q_row_stride) + ulong(head) * ulong(D);
+        q0 = q_ptr[lane];
+        q1 = q_ptr[lane + 32u];
+    }
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float running_max = 0.0f;
+    float running_sum = 0.0f;
+
+    threadgroup float k_tile[BK * D];
+    threadgroup float v_tile[BK * D];
+    threadgroup float bias_tile[BK];
+
+    for (uint k_base = 0; k_base < l_k; k_base += BK) {
+        uint k_lim = min(BK, l_k - k_base);
+        for (uint idx = tid_flat; idx < BK * D; idx += 256u) {
+            uint kk = idx >> 6;
+            uint dd = idx & 63u;
+            if (kk < k_lim) {
+                ulong kv_off = b_kv_base + ulong(k_base + kk) * ulong(kv_row_stride) + ulong(kv_head) * ulong(D) + ulong(dd);
+                k_tile[idx] = k[kv_off];
+                v_tile[idx] = v[kv_off];
+            }
+        }
+        if (tid_flat < BK) {
+            bias_tile[tid_flat] = (has_bias != 0 && tid_flat < k_lim) ? bias_row[k_base + tid_flat] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_q) {
+            for (uint kk = 0; kk < k_lim; ++kk) {
+                uint base = kk * D;
+                float dot_val = fma(q0, k_tile[base + lane], q1 * k_tile[base + lane + 32u]);
+                float score = simd_sum(dot_val) * scale + bias_tile[kk];
+
+                bool is_first = (k_base == 0 && kk == 0);
+                float new_max = is_first ? score : max(running_max, score);
+                float alpha = is_first ? 0.0f : exp(running_max - new_max);
+                float w = exp(score - new_max);
+                running_sum = fma(running_sum, alpha, w);
+                running_max = new_max;
+
+                acc0 = fma(acc0, alpha, w * v_tile[base + lane]);
+                acc1 = fma(acc1, alpha, w * v_tile[base + lane + 32u]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_q) {
+        float inv_sum = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
+        device float* out_ptr = out + b_q_base + ulong(q_pos) * ulong(q_row_stride) + ulong(head) * ulong(D);
+        out_ptr[lane] = acc0 * inv_sum;
+        out_ptr[lane + 32u] = acc1 * inv_sum;
+    }
+}
+
 /// Fused online-softmax Relative-Key Self-Attention for `SemanticModel` (`w2v-bert-2.0`):
 /// Eliminates the huge `[T, T, 64]` and `[B, 16, T, T]` intermediate tensors!
 /// - `q`, `k`, `v`: `[B, T, H, D]` (row-major FP32, `H=16, D=64`)

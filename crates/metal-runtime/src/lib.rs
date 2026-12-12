@@ -66,7 +66,7 @@ pub use asr_ops::AsrMetalOps;
 pub use audio_ops::AudioMetalOps;
 pub use context::{
     BufferSlice, CommandBatch, MetalBuffer, MetalContext, MetalResidencySet, MetalTier, PodElement,
-    ScratchArena,
+    ScratchArena, with_autoreleasepool,
 };
 pub use loader::{LinearWeightF32, QuantizedLinearF32, SafetensorsReader, TensorInfo};
 pub use ops::MetalOps;

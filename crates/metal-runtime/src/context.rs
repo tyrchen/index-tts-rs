@@ -13,7 +13,11 @@ use std::{
 
 use dispatch2::DispatchData;
 use half::{bf16, f16};
-use objc2::{rc::Retained, runtime::ProtocolObject, sel};
+use objc2::{
+    rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
+    sel,
+};
 use objc2_foundation::{NSObjectProtocol, NSString};
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
@@ -25,6 +29,13 @@ use objc2_metal::{
 use crate::{
     EMBEDDED_METALLIB_METAL2, EMBEDDED_METALLIB_METAL3, EMBEDDED_METALLIB_METAL4, MetalError,
 };
+
+/// Runs `f` inside an Objective-C `@autoreleasepool` so temporary Apple Metal objects
+/// (`MTLCommandBuffer`, `MTLComputeCommandEncoder`, internal driver allocations) created on
+/// long-lived worker threads are drained immediately instead of retaining `MTLBuffer`s forever.
+pub fn with_autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    autoreleasepool(|_| f())
+}
 
 /// Active embedded AOT Metal shader tier selected at runtime for the host GPU and macOS version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,14 +300,18 @@ impl MetalContext {
     /// # Errors
     /// Returns [`MetalError::Init`] if allocation fails.
     pub fn alloc_buffer(&self, byte_len: usize) -> Result<MetalBuffer, MetalError> {
-        let size = byte_len.max(16);
-        let raw = self
-            .device
-            .newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(|| MetalError::Init(format!("failed to allocate {size}-byte MTLBuffer")))?;
-        Ok(MetalBuffer {
-            raw,
-            byte_len: size,
+        autoreleasepool(|_| {
+            let size = byte_len.max(16);
+            let raw = self
+                .device
+                .newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| {
+                    MetalError::Init(format!("failed to allocate {size}-byte MTLBuffer"))
+                })?;
+            Ok(MetalBuffer {
+                raw,
+                byte_len: size,
+            })
         })
     }
 
@@ -407,17 +422,19 @@ impl MetalContext {
     /// # Errors
     /// Returns [`MetalError::Init`] if command buffer or encoder creation fails.
     pub fn begin_batch(&self) -> Result<CommandBatch, MetalError> {
-        let cmd = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| MetalError::Init("failed to create MTLCommandBuffer".to_owned()))?;
-        let enc = cmd.computeCommandEncoder().ok_or_else(|| {
-            MetalError::Init("failed to create MTLComputeCommandEncoder".to_owned())
-        })?;
-        Ok(CommandBatch {
-            cmd,
-            enc,
-            ended: false,
+        autoreleasepool(|_| {
+            let cmd = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| MetalError::Init("failed to create MTLCommandBuffer".to_owned()))?;
+            let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                MetalError::Init("failed to create MTLComputeCommandEncoder".to_owned())
+            })?;
+            Ok(CommandBatch {
+                cmd,
+                enc,
+                ended: false,
+            })
         })
     }
 }
@@ -1004,17 +1021,20 @@ impl CommandBatch {
     /// # Errors
     /// Returns [`MetalError::CommandBuffer`] if Metal reports a GPU execution error.
     pub fn commit_and_wait(mut self) -> Result<(), MetalError> {
-        self.ended = true;
-        self.enc.endEncoding();
-        self.cmd.commit();
-        self.cmd.waitUntilCompleted();
-        if self.cmd.status() == MTLCommandBufferStatus::Error {
-            let msg = self
-                .cmd
-                .error()
-                .map_or_else(|| "unknown Metal GPU error".to_owned(), |e| e.to_string());
-            return Err(MetalError::CommandBuffer(msg));
-        }
-        Ok(())
+        autoreleasepool(|_| {
+            self.ended = true;
+            self.enc.endEncoding();
+            self.cmd.commit();
+            self.cmd.waitUntilCompleted();
+            if self.cmd.status() == MTLCommandBufferStatus::Error {
+                let msg = self
+                    .cmd
+                    .error()
+                    .map_or_else(|| "unknown Metal GPU error".to_owned(), |e| e.to_string());
+                return Err(MetalError::CommandBuffer(msg));
+            }
+            drop(self);
+            Ok(())
+        })
     }
 }

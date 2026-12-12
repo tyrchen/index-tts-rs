@@ -46,6 +46,40 @@ kernel void dw_conv1d_f32(
     y[(ulong(b) * ulong(t_out) + ulong(to)) * ulong(channels) + ulong(c)] = acc;
 }
 
+/// General 1D im2col for channel-last `[B, T_in, C_in]` -> `[B * T_out, K * C_in]` with inline
+/// zero-padding so dense 1D convolutions (`groups == 1`) execute via `f32_gemm_nax` / `f32_gemm`:
+/// - `x`: `[B, T_in, C_in]`
+/// - `col`: `[B * T_out, K * C_in]`
+/// Grid: `(K * C_in, T_out, B)`.
+kernel void im2col_1d_f32(
+    device const float* x [[buffer(0)]],
+    device float* col [[buffer(1)]],
+    constant uint& batch [[buffer(2)]],
+    constant uint& t_in [[buffer(3)]],
+    constant uint& t_out [[buffer(4)]],
+    constant uint& c_in [[buffer(5)]],
+    constant uint& kernel_size [[buffer(6)]],
+    constant uint& stride [[buffer(7)]],
+    constant uint& dilation [[buffer(8)]],
+    constant int& pad_left [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint kc = gid.x;
+    uint to = gid.y;
+    uint b = gid.z;
+    uint total_kc = kernel_size * c_in;
+    if (kc >= total_kc || to >= t_out || b >= batch) return;
+
+    uint k = kc / c_in;
+    uint c = kc - k * c_in;
+    int ti = int(to * stride + k * dilation) - pad_left;
+    float val = 0.0f;
+    if (ti >= 0 && uint(ti) < t_in) {
+        val = x[(ulong(b) * ulong(t_in) + ulong(ti)) * ulong(c_in) + ulong(c)];
+    }
+    col[(ulong(b) * ulong(t_out) + ulong(to)) * ulong(total_kc) + ulong(kc)] = val;
+}
+
 /// General dense or grouped 1D convolution in channel-last layout with inline zero-padding:
 /// - `x`: `[B, T_in, C_in]`
 /// - `w`: `[C_out, K, C_in / groups]`

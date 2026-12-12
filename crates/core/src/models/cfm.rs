@@ -586,6 +586,7 @@ impl WaveNet {
         );
 
         let h = arena.alloc_f32(rows * CFM_DIM)?;
+        let im2col = arena.alloc_f32(rows * CFM_WN_KERNEL * CFM_DIM)?;
         let acts = arena.alloc_f32(rows * CFM_DIM * 2)?;
         let gated = arena.alloc_f32(rows * CFM_DIM)?;
         let rs = arena.alloc_f32(rows * CFM_DIM * 2)?;
@@ -598,22 +599,17 @@ impl WaveNet {
             let g_i = g_all
                 .subslice(i * CFM_DIM * 2 * 4, CFM_DIM * 2 * 4)
                 .map_err(metal_err)?;
-            rt.audio.conv1d_f32(
+            rt.audio
+                .im2col_1d_f32(batch, h, im2col, b, t, t, CFM_DIM, CFM_WN_KERNEL, 1, 1, 2);
+            rt.ops.matmul_f32(
                 batch,
-                h,
+                im2col,
                 layer.in_weight.as_slice(),
                 Some(layer.in_bias.as_slice()),
                 acts,
-                b,
-                t,
-                t,
-                CFM_DIM,
+                rows,
+                CFM_WN_KERNEL * CFM_DIM,
                 CFM_DIM * 2,
-                CFM_WN_KERNEL,
-                1,
-                1,
-                2,
-                1,
             );
             rt.ops
                 .broadcast_col_f32(batch, acts, g_i, acts, rows, CFM_DIM * 2, false);

@@ -846,7 +846,9 @@ impl<'a> Continuation<'a> {
 fn run_actor_loop(mut state: MlxWorkerState, cmd_rx: &Receiver<EngineCommand>) {
     while let Ok(cmd) = cmd_rx.recv() {
         let shutdown = matches!(cmd, EngineCommand::Shutdown { .. });
-        state.handle_command(cmd);
+        index_tts_metal_runtime::with_autoreleasepool(|| {
+            state.handle_command(cmd);
+        });
         if shutdown {
             break;
         }

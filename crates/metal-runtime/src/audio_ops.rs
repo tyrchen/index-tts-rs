@@ -18,6 +18,7 @@ use crate::{
 /// Precompiled FP32 convolution and audio-model compute pipelines.
 pub struct AudioMetalOps {
     dw_conv1d_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    im2col_1d_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     conv1d_general_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     conv_transpose1d_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     kaiser_upsample_2x_snake_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -47,6 +48,7 @@ impl AudioMetalOps {
     pub fn new(ctx: &MetalContext) -> Result<Self, MetalError> {
         Ok(Self {
             dw_conv1d_f32: ctx.pipeline("dw_conv1d_f32")?,
+            im2col_1d_f32: ctx.pipeline("im2col_1d_f32")?,
             conv1d_general_f32: ctx.pipeline("conv1d_general_f32")?,
             conv_transpose1d_f32: ctx.pipeline("conv_transpose1d_f32")?,
             kaiser_upsample_2x_snake_f32: ctx.pipeline("kaiser_upsample_2x_snake_f32")?,
@@ -97,6 +99,42 @@ impl AudioMetalOps {
         batch.set_bytes(11, &pad_left);
         batch.set_bytes(12, &has_bias);
         batch.dispatch_threads((channels, t_out, b), (channels.min(32), t_out.min(8), 1));
+    }
+
+    /// General 1D `im2col` (`[B, T_in, C_in] -> [B * T_out, K * C_in]`) with inline zero-padding
+    /// for accelerating large dense `conv1d` layers via `MetalOps::matmul_f32` (Metal 4 NAX /
+    /// Metal 3 `simdgroup_matrix`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn im2col_1d_f32(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        col: BufferSlice<'_>,
+        b: usize,
+        t_in: usize,
+        t_out: usize,
+        c_in: usize,
+        kernel_size: usize,
+        stride: usize,
+        dilation: usize,
+        pad_left: i32,
+    ) {
+        let total_kc = kernel_size.saturating_mul(c_in);
+        if b == 0 || t_out == 0 || total_kc == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.im2col_1d_f32);
+        batch.set_slice(0, x);
+        batch.set_slice(1, col);
+        batch.set_bytes(2, &(b as u32));
+        batch.set_bytes(3, &(t_in as u32));
+        batch.set_bytes(4, &(t_out as u32));
+        batch.set_bytes(5, &(c_in as u32));
+        batch.set_bytes(6, &(kernel_size as u32));
+        batch.set_bytes(7, &(stride as u32));
+        batch.set_bytes(8, &(dilation as u32));
+        batch.set_bytes(9, &pad_left);
+        batch.dispatch_threads((total_kc, t_out, b), (total_kc.min(64), t_out.min(4), 1));
     }
 
     /// General dense or grouped 1D convolution (`[B, T_in, C_in] -> [B, T_out, C_out]`,
