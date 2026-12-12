@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here.
 
+## 0.6.3
+
+- Fixed `itts align` failing on Apple Silicon when MLX's JIT metallib omits the
+  `steel_attention_float32_bq64_bk32_bd64_wm4_wn1_maskfloat32` kernel specialization
+  (`clade:IDEA-439`). Both `SemanticModel` (`w2v-bert-2.0`) and `EmoVec` Perceiver
+  now compute `Float32` additive-mask attention with explicit `matmul + softmax_axis + matmul`
+  using standard Metal GEMM/softmax kernels, matching `RelPosMultiHeadAttention`.
+
 ## 0.6.2
 
 - `itts models pull` no longer requires `config.yaml` and `glossary.yaml`, which the

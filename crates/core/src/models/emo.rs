@@ -9,7 +9,7 @@ use std::path::Path;
 
 use mlx_rs::{
     Array,
-    fast::{ScaledDotProductAttentionMask, layer_norm, scaled_dot_product_attention},
+    fast::layer_norm,
     nn::{gelu, relu, silu},
     ops::{
         addmm, broadcast_to, concatenate, conv1d, conv2d, indexing::IndexOp, maximum, sigmoid,
@@ -424,17 +424,19 @@ impl PercLayer {
             .reshape(&[b, s, heads, head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
 
-        let attn_out = scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            PERC_ATTN_SCALE,
-            Some(ScaledDotProductAttentionMask::Array(amask)),
-            None,
-        )?
-        .transpose_axes(&[0, 2, 1, 3])?
-        .reshape(&[b, n, inner])?
-        .matmul(self.to_out_weight.t())?;
+        // Use explicit matmul + softmax instead of fused SDPA with a Float32 additive mask,
+        // matching `RelPosMultiHeadAttention` and avoiding missing
+        // `steel_attention_float32_*_maskfloat32` specializations in MLX JIT metallibs
+        // (clade:IDEA-439).
+        let scores = q
+            .matmul(k.transpose_axes(&[0, 1, 3, 2])?)?
+            .multiply(Array::from_f32(PERC_ATTN_SCALE))?
+            .add(amask)?;
+        let attn_out = softmax_axis(&scores, -1, Some(true))?
+            .matmul(&v)?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, n, inner])?
+            .matmul(self.to_out_weight.t())?;
 
         let latents = attn_out.add(latents)?;
 
